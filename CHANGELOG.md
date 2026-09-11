@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- The CRC-32 of lzip and xz and the CRC-64 of xz are computed eight bytes at a time, and on aarch64 the `optimization`
+  feature uses the processor's CRC-32 instructions where they are present. They went byte by byte before.
+
 ## 0.27.0 - 2026-12-20
 
 ### Added
