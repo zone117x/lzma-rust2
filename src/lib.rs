@@ -633,6 +633,10 @@ struct StickyError {
 #[cfg(feature = "std")]
 impl StickyError {
     fn new(error: Error) -> Self {
+        Self::of(&error)
+    }
+
+    fn of(error: &Error) -> Self {
         Self {
             kind: error.kind(),
             message: error.to_string(),
@@ -656,7 +660,11 @@ struct StickyError {
 #[cfg(not(feature = "std"))]
 impl StickyError {
     fn new(error: Error) -> Self {
-        Self { error }
+        Self::of(&error)
+    }
+
+    fn of(error: &Error) -> Self {
+        Self { error: *error }
     }
 
     fn report(&self) -> Error {

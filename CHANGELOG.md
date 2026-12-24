@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `XzWriterMt` applies the pre-filters in every block. It named them in the block headers and compressed the data as it
   was, so the stream decoded to the wrong bytes.
+- `Lzma2Reader` reports an error again on every later read. A stream that ended inside the header of its first LZMA chunk
+  sent the next read into an endless loop.
 
 ## 0.27.0 - 2026-12-20
 

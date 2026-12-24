@@ -1243,6 +1243,56 @@ fn lzma2_reader_survives_reading_on_after_a_refused_distance() {
     assert_eq!(errors.len(), 4);
 }
 
+/// The second chunk empties the window and then has properties that do not exist, which leaves
+/// the decoder of the first chunk, and its repeat distances, over an empty window.
+#[test]
+fn lzma2_reader_survives_reading_on_after_a_reset_with_bad_properties() {
+    let data: Vec<u8> = (0..3000u32).map(|i| (i % 700 / 3) as u8).collect();
+    let mut writer = Lzma2Writer::new(Vec::new(), Lzma2Options::with_preset(1));
+    writer.write_all(&data).unwrap();
+    let mut input = writer.finish().unwrap();
+    input.pop();
+    input.extend([0xE0, 0x0F, 0xFF, 0, 60, 0xFF]);
+    input.extend([0; 100]);
+
+    let errors = read_on(Lzma2Reader::new(input.as_slice(), 1 << 20, None));
+    assert_eq!(errors, [std::io::ErrorKind::InvalidInput; 4]);
+}
+
+/// The input ends inside the header of the first LZMA chunk. Reading on never returned.
+#[test]
+fn lzma2_reader_repeats_the_error_of_a_header_cut_short() {
+    let input = [1, 0, 0, 0x55, 0xC0, 0, 110];
+    for length in 5..input.len() {
+        let errors = read_on(Lzma2Reader::new(&input[..=length], 256, None));
+        assert_eq!(errors, [std::io::ErrorKind::UnexpectedEof; 4]);
+    }
+}
+
+/// The first report of a source's error is that error, not a copy without its type.
+#[test]
+fn lzma2_reader_passes_the_error_of_its_source_on() {
+    #[derive(Debug)]
+    struct Mine;
+    impl std::fmt::Display for Mine {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("mine")
+        }
+    }
+    impl std::error::Error for Mine {}
+    struct Fails;
+    impl Read for Fails {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other(Mine))
+        }
+    }
+
+    let mut reader = Lzma2Reader::new(Fails, 4096, None);
+    let error = reader.read(&mut [0; 16]).unwrap_err();
+    assert!(error.get_ref().unwrap().is::<Mine>());
+    assert_eq!(reader.read(&mut [0; 16]).unwrap_err().to_string(), "mine");
+}
+
 /// The usage a decoder reports, and checks its limit against, covers what it allocates, whatever
 /// the layout of its probabilities. The dictionary is the smallest, so that the model counts.
 #[test]
