@@ -55,12 +55,41 @@
 
 extern crate alloc;
 
-#[cfg(not(all(feature = "optimization", target_arch = "aarch64")))]
+// The assembly loads pairs of probabilities as little endian words and keeps
+// pointers in 64 bits, so big endian and ILP32 aarch64 targets go without it.
+#[cfg(not(all(
+    feature = "optimization",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64"
+)))]
 mod decoder;
-#[cfg(all(feature = "optimization", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "optimization",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64"
+))]
 mod decoder_fast;
-#[cfg(all(feature = "optimization", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "optimization",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64"
+))]
 use decoder_fast as decoder;
+/// The decoder of the other targets, for the test that compares the two.
+#[cfg(all(
+    test,
+    feature = "encoder",
+    feature = "optimization",
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64"
+))]
+#[allow(dead_code)]
+#[path = "decoder.rs"]
+mod decoder_portable;
 mod lz;
 #[cfg(feature = "lzip")]
 mod lzip;

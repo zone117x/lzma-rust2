@@ -582,6 +582,11 @@ impl RangeReader for SliceRangeReader<'_> {
     fn buf(&self) -> &[u8] {
         self.buf
     }
+
+    #[inline(always)]
+    fn symbol_limit(&self) -> usize {
+        self.symbol_limit
+    }
 }
 
 pub(crate) trait RangeReader {
@@ -628,6 +633,13 @@ pub(crate) trait RangeReader {
     #[inline(always)]
     fn buf(&self) -> &[u8] {
         unimplemented!("not a buffer reader")
+    }
+
+    /// The position in the buffer a symbol may no longer start at, for a
+    /// reader that has one of its own.
+    #[inline(always)]
+    fn symbol_limit(&self) -> usize {
+        usize::MAX
     }
 }
 

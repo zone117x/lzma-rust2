@@ -92,6 +92,26 @@ struct Symbols {
     pending: u32,
 }
 
+impl Symbols {
+    /// Whether every byte these symbols may ask for at a repeat distance is in
+    /// the window, which the kernel relies on: it checks a distance when it
+    /// decodes one, and not again when a later symbol uses it.
+    ///
+    /// It does not hold after an error. A refused distance stays the first
+    /// repeat distance, and an LZMA2 chunk may empty the window and then turn
+    /// out to have bad properties, so a caller that reads on gets the decoder
+    /// in Rust, which checks every use.
+    fn within(&self, full: usize) -> bool {
+        // The distances start out at one. Before the first byte only a match
+        // can ask for it, and the kernel leaves that match to Rust.
+        (full > 0 || self.state < NUM_LIT_STATES as u32)
+            && self
+                .reps
+                .iter()
+                .all(|&rep| rep != 0 && rep as usize <= full.max(1))
+    }
+}
+
 // The one normalisation before every bit: pull a byte in when the range's
 // top byte is clear. The read is not checked: a symbol starts only with
 // twenty bytes left in the buffer and takes at most twenty, so it never
@@ -639,14 +659,26 @@ struct Coder<'a> {
     code: u32,
     pos: usize,
     buf: &'a [u8],
+    /// A symbol may start only before this position: whole symbols, twenty
+    /// bytes at most, are sure to be in the buffer from any of them.
+    limit: usize,
 }
 
-impl Coder<'_> {
-    /// Whether a whole symbol, twenty bytes at most, is sure to be in the
-    /// buffer from `pos`.
+impl<'a> Coder<'a> {
+    /// `symbol_limit` is the reader's own limit on where a symbol may start.
+    fn new(state: RangeCoderState, pos: usize, buf: &'a [u8], symbol_limit: usize) -> Self {
+        Self {
+            range: state.range,
+            code: state.code,
+            pos,
+            buf,
+            limit: symbol_limit.min((buf.len() + 1).saturating_sub(IN_REQUIRED)),
+        }
+    }
+
     #[inline(always)]
     fn has_symbol(&self) -> bool {
-        self.pos + IN_REQUIRED <= self.buf.len()
+        self.pos < self.limit
     }
 
     /// Decodes symbols into the window until the output is full, the input
@@ -654,14 +686,18 @@ impl Coder<'_> {
     /// fails, and says which.
     #[inline(never)]
     fn run(&mut self, probs: &mut [u16], w: &mut WindowParts<'_>, st: &mut Symbols) -> Exit {
-        debug_assert!(probs.len() >= NUM_BASE_PROBS);
+        // What the kernel's unchecked reads and writes rest on, besides what
+        // it checks itself; `raw_parts` asserts the window's part.
+        assert!(self.has_symbol() && self.limit + IN_REQUIRED <= self.buf.len() + 1);
+        assert!(probs.len() >= NUM_BASE_PROBS + (LITERAL_CODER_STRIDE << (st.lc + st.lp)));
+        assert!(st.within(w.full()));
         let (dic, dic_pos, dic_limit, dic_full, dic_size) = w.raw_parts();
         let mut run = Run {
             probs: probs.as_mut_ptr(),
             buf: self.buf.as_ptr(),
             pos: self.buf[self.pos..].as_ptr(),
             last: self.buf[self.buf.len() - 1..].as_ptr(),
-            stop: self.buf[self.buf.len() - IN_REQUIRED..].as_ptr(),
+            stop: self.buf[self.limit - 1..].as_ptr(),
             range: u64::from(self.range),
             code: u64::from(self.code),
             dic,
@@ -688,9 +724,10 @@ impl Coder<'_> {
         // bytes past a position it only starts a symbol at with twenty bytes
         // left, and the window between the position and
         // the limit, itself below the window's size, with every source byte
-        // read behind the position by a distance below the window's fill,
-        // which it checks, and a copy that would reach before the window's
-        // start or past its end left to Rust. The stack is used below the
+        // read behind the position by a distance below the window's fill: the
+        // repeat distances it starts with are (asserted above), and it checks
+        // each one it decodes. A copy that would reach before the window's
+        // start or past its end is left to Rust. The stack is used below the
         // pointer and restored.
         unsafe {
             core::arch::asm!(
@@ -1296,17 +1333,17 @@ impl LzmaDecoder {
         };
         let probs = &mut self.probs[..];
         let mut result = Ok(());
-        if rc.inner().is_buffer() {
+        if rc.inner().is_buffer() && st.within(w.full()) {
             // The symbols a whole one of which is sure to be in the buffer,
             // through the kernel; the last few bytes are left to the loop
             // below.
-            let state = rc.state();
-            let mut coder = Coder {
-                range: state.range,
-                code: state.code,
-                pos: rc.inner().pos(),
-                buf: rc.inner().buf(),
-            };
+            let reader = rc.inner();
+            let mut coder = Coder::new(
+                rc.state(),
+                reader.pos(),
+                reader.buf(),
+                reader.symbol_limit(),
+            );
             while w.has_space() && coder.has_symbol() {
                 match coder.run(probs, &mut w, &mut st) {
                     Exit::Limit => break,
@@ -1559,6 +1596,101 @@ impl LzmaDecoder {
             let high = base + LEN_HIGH;
             2 * LEN_NUM_LOW_SYMBOLS as u32
                 + Self::tree(rc, &mut probs[high..high + LEN_NUM_HIGH_SYMBOLS])
+        }
+    }
+}
+
+#[cfg(all(test, feature = "encoder"))]
+mod tests {
+    use alloc::{vec, vec::Vec};
+
+    use super::*;
+    use crate::{LzmaOptions, LzmaWriter, Write, range_dec::SliceRangeReader};
+
+    /// Decodes `input` a step of output at a time, up to the end or an error,
+    /// and gives back the output, the error, the range coder and the position.
+    macro_rules! decode {
+        ($decoder:ty, $props:expr, $input:expr, $dict_size:expr, $step:expr) => {{
+            let (lc, lp, pb) = $props;
+            let input: &[u8] = $input;
+            let code = u32::from_be_bytes([input[1], input[2], input[3], input[4]]);
+            let state = RangeCoderState {
+                range: u32::MAX,
+                code,
+            };
+            let body = &input[5..];
+            let source = SliceRangeReader::new(body, body.len(), body.len() - (IN_REQUIRED - 1));
+            let mut rc = RangeDecoder::from_parts(source, state);
+            let mut lz = LzDecoder::new($dict_size, None);
+            let mut decoder = <$decoder>::new(lc, lp, pb);
+            let mut output = Vec::new();
+            let mut piece = vec![0; $step];
+            let error = loop {
+                lz.set_limit($step).unwrap();
+                let result = decoder.decode(&mut lz, &mut rc);
+                let count = lz.flush(&mut piece, 0).unwrap();
+                output.extend_from_slice(&piece[..count]);
+                if result.is_err() || count == 0 || output.len() > 1 << 20 {
+                    break result.err().map(|error| alloc::format!("{error}"));
+                }
+            };
+            let marker = decoder.end_marker_detected();
+            let state = (rc.state().range, rc.state().code, rc.inner().pos());
+            (output, error, marker, state)
+        }};
+    }
+
+    #[test]
+    fn matches_the_portable_decoder() {
+        let mut random = 0x2545_F491u32;
+        let mut next = move || {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random as usize
+        };
+        // Runs, repeats at all distances and bytes that miss a match by a bit.
+        let mut data = vec![7u8; 40];
+        while data.len() < 30_000 {
+            match next() % 3 {
+                0 => data.extend((0..next() % 9).map(|_| next() as u8)),
+                1 => data.push(data[data.len() - 1 - next() % 30] ^ 1 << (next() % 8)),
+                _ => {
+                    let from = data.len() - 1 - next() % data.len().min(5000);
+                    (0..next() % 300).for_each(|at| data.push(data[from + at]));
+                }
+            }
+        }
+
+        let all = (0..=4).flat_map(|lc| (0..=4 - lc).map(move |lp| (lc, lp)));
+        for (lc, lp) in all.chain([(8, 0), (0, 4), (6, 2)]) {
+            let pb = (next() % 5) as u32;
+            let mut options = LzmaOptions::with_preset(1);
+            (options.lc, options.lp, options.pb) = (lc, lp, pb);
+            options.dict_size = 4096;
+            let mut writer = LzmaWriter::new_no_header(Vec::new(), &options, true).unwrap();
+            writer.write_all(&data).unwrap();
+            let valid = writer.finish().unwrap();
+
+            for damaged in 0..40 {
+                let mut input = valid.clone();
+                if damaged > 0 {
+                    let at = 1 + next() % (input.len() - 1);
+                    input[at] ^= 1 << (next() % 8);
+                }
+                let step = [1 + next() % 40, 1 + next() % 5000][damaged % 2];
+                let props = (lc, lp, pb);
+                let fast = decode!(LzmaDecoder, props, &input, 4096, step);
+                let portable = decode!(
+                    crate::decoder_portable::LzmaDecoder,
+                    props,
+                    &input,
+                    4096,
+                    step
+                );
+                assert!(fast == portable, "{props:?} step {step} case {damaged}");
+                assert!(damaged > 0 || data.starts_with(&fast.0));
+            }
         }
     }
 }

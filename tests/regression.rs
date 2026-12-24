@@ -4,9 +4,9 @@ use std::{
 };
 
 use lzma_rust2::{
-    LzipOptions, LzipReaderMt, LzipWriter, Lzma2Options, Lzma2Reader, Lzma2ReaderMt, Lzma2Writer,
-    Lzma2WriterMt, LzmaOptions, LzmaReader, LzmaWriter, XzOptions, XzReader, XzReaderMt,
-    XzWriterMt, xz_uncompressed_size,
+    Action, LzipOptions, LzipReaderMt, LzipWriter, Lzma2Options, Lzma2Reader, Lzma2ReaderMt,
+    Lzma2Writer, Lzma2WriterMt, LzmaOptions, LzmaReader, LzmaStream, LzmaWriter, XzOptions,
+    XzReader, XzReaderMt, XzWriterMt, xz_uncompressed_size,
 };
 
 fn regression_lzma2_reader_mt(input_data: &[u8], expected_output: &[u8], dict_size: u32) {
@@ -1203,4 +1203,76 @@ fn xz_uncompressed_size_rejects_index_records_past_the_index() {
 
     assert!(result.unwrap().is_err());
     assert!(peak < 1 << 20, "peak {peak} bytes");
+}
+
+/// Reads on after every error, which a reader has to survive.
+fn read_on(mut reader: impl Read) -> Vec<std::io::ErrorKind> {
+    let mut output = [0; 512];
+    let mut errors = Vec::new();
+    while errors.len() < 4 {
+        match reader.read(&mut output) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => errors.push(error.kind()),
+        }
+    }
+    errors
+}
+
+/// A literal, a match at the distance 0x7FFFFFF0 and the bit of another literal, for lc=0, lp=0
+/// and pb=0. The distance is refused, and stays the one that literal is decoded against.
+fn refused_distance() -> Vec<u8> {
+    let mut input = vec![0, 55, 195, 220, 127, 255, 252, 42, 75, 0, 0, 0];
+    input.resize(100, 0);
+    input
+}
+
+#[test]
+fn lzma_reader_survives_reading_on_after_a_refused_distance() {
+    let input = refused_distance();
+    let reader = LzmaReader::new(input.as_slice(), 4096, 0, 0, 0, 4096, None).unwrap();
+    assert_eq!(read_on(reader).len(), 4);
+}
+
+#[test]
+fn lzma2_reader_survives_reading_on_after_a_refused_distance() {
+    let body = refused_distance();
+    let mut input = vec![0xE0, 0x0F, 0xFF, 0, body.len() as u8 - 1, 0];
+    input.extend(body);
+    let errors = read_on(Lzma2Reader::new(input.as_slice(), 4096, None));
+    assert_eq!(errors.len(), 4);
+}
+
+/// The usage a decoder reports, and checks its limit against, covers what it allocates, whatever
+/// the layout of its probabilities. The dictionary is the smallest, so that the model counts.
+#[test]
+fn decoder_memory_usage_covers_the_allocations() {
+    let data = include_bytes!("data/apache2.txt");
+    for (lc, lp) in [(0, 0), (3, 0), (4, 0), (0, 4), (8, 0), (8, 4)] {
+        let mut options = LzmaOptions::with_preset(1);
+        (options.lc, options.lp, options.dict_size) = (lc, lp, 4096);
+        let mut writer = LzmaWriter::new_use_header(Vec::new(), &options, None).unwrap();
+        writer.write_all(data).unwrap();
+        let input = writer.finish().unwrap();
+
+        let mut usage = 0;
+        let mut output = vec![0; data.len()];
+        let peak = allocation_tracking::peak(|| {
+            let mut stream = LzmaStream::new_mem_limit(u32::MAX, None);
+            let mut produced = 0;
+            // In small pieces, so that the stream tries to finish and backs out.
+            for piece in input.chunks(100) {
+                let result = stream
+                    .process(piece, &mut output[produced..], Action::Run)
+                    .unwrap();
+                produced += result.bytes_produced;
+            }
+            assert_eq!(produced, data.len());
+            usage = stream.memory_usage().unwrap() as usize * 1024;
+        });
+        assert!(output == data);
+        assert!(peak <= usage, "lc={lc} lp={lp}: {peak} over {usage}");
+        // Nor is it padded: the model is most of it.
+        assert!(lc + lp < 8 || peak * 10 > usage * 9);
+    }
 }
