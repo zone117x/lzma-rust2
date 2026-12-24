@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A match shorter than sixteen bytes whose source lies a word or more from its destination in the window is copied as
   one masked word rather than through `memcpy`, on every target.
 
+### Fixed
+
+- `XzWriterMt` applies the pre-filters in every block. It named them in the block headers and compressed the data as it
+  was, so the stream decoded to the wrong bytes.
+
 ## 0.27.0 - 2026-12-20
 
 ### Added
