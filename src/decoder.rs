@@ -7,6 +7,9 @@ use super::{
 };
 use crate::{error_out_of_memory, range_dec::RangeReader};
 
+/// How many probabilities a literal coder takes up.
+pub(crate) const LITERAL_CODER_STRIDE: usize = 0x300;
+
 pub(crate) struct LzmaDecoder {
     coder: LzmaCoder,
     literal_decoder: LiteralDecoder,

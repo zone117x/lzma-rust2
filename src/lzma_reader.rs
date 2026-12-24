@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use crate::{
     ByteReader, DICT_SIZE_MAX, Read, StickyError,
-    decoder::LzmaDecoder,
+    decoder::{LITERAL_CODER_STRIDE, LzmaDecoder},
     error_eof, error_invalid_data, error_invalid_input, error_out_of_memory, error_unsupported,
     filter::{FilterConfig, StreamFilter},
     is_out_of_memory,
@@ -35,7 +35,7 @@ pub fn get_memory_usage(dict_size: u32, lc: u32, lp: u32) -> crate::Result<u32> 
 
 /// The size in bytes of the probability model for the given literal bits.
 fn probability_model_size(lc: u32, lp: u32) -> u32 {
-    (2 * 0x300) << (lc + lp)
+    (2 * LITERAL_CODER_STRIDE as u32) << (lc + lp)
 }
 
 fn get_dict_size(dict_size: u32) -> crate::Result<u32> {
@@ -597,7 +597,7 @@ impl<R: Read> Read for LzmaReader<R> {
 /// The worst case is a match with the maximum length at the maximum distance:
 /// 22 probability-coded bits plus 26 direct bits, which together can consume at
 /// most 20 input bytes.
-const IN_REQUIRED: usize = 20;
+pub(crate) const IN_REQUIRED: usize = 20;
 
 /// Capacity of the carry buffer: up to 19 bytes left over from the last call,
 /// plus 20 fresh ones.

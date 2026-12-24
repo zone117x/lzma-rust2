@@ -649,9 +649,12 @@ fn empty_input_asks_for_more() {
 /// Memory a member with the given dictionary size needs, in KiB. LZIP fixes
 /// lc=3 and lp=0.
 fn member_memory(dict_size: u32) -> u32 {
-    // A speculative finish snapshots a probability model and part of the dictionary.
-    let speculation = ((2 * 0x300) << 3) + 4096;
-    lzma_rust2::lzma_get_memory_usage(dict_size, 3, 0).unwrap() + speculation / 1024
+    let decoder = lzma_rust2::lzma_get_memory_usage(dict_size, 3, 0).unwrap();
+    // A speculative finish snapshots a probability model and part of the dictionary. The size of
+    // the model depends on the decoder: it is what the usage holds past the dictionary and a
+    // fixed 10 KiB.
+    let model = decoder - dict_size / 1024 - 10;
+    decoder + model + 4096 / 1024
 }
 
 #[test]

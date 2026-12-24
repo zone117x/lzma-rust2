@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The CRC-32 of lzip and xz and the CRC-64 of xz are computed eight bytes at a time, and on aarch64 the `optimization`
   feature uses the processor's CRC-32 instructions where they are present. They went byte by byte before.
+- On aarch64 the `optimization` feature decodes LZMA through an inline assembly kernel that decodes whole runs of
+  symbols: the range coder, the window's position, the state and the repeat distances stay in registers from one
+  symbol to the next, and both children of a bit tree node are loaded before the bit that chooses between them is
+  known, the way the LZMA SDK's arm64 decoder works. The decoder that carries it keeps its probabilities in the layout
+  of 7-Zip's `LzmaDec.c`. Other targets keep the decoder they had.
+- A match shorter than sixteen bytes whose source lies a word or more from its destination in the window is copied as
+  one masked word rather than through `memcpy`, on every target.
 
 ## 0.27.0 - 2026-12-20
 
