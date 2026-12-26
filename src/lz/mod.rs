@@ -144,3 +144,33 @@ fn extend_match_safe(s1: &[u8], s2: &[u8]) -> usize {
         extended_len
     }
 }
+
+/// Asks for the cache line of `slice[index]`, which is read a little later. An index out of
+/// bounds does nothing.
+#[inline(always)]
+fn prefetch<T>(slice: &[T], index: usize) {
+    #[cfg(all(feature = "optimization", target_arch = "aarch64"))]
+    if let Some(item) = slice.get(index) {
+        // SAFETY: A prefetch changes no register and no memory, and the address is valid.
+        unsafe {
+            core::arch::asm!(
+                "prfm pldl1keep, [{item}]",
+                item = in(reg) item as *const T,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+    }
+
+    #[cfg(all(feature = "optimization", target_arch = "x86_64"))]
+    if let Some(item) = slice.get(index) {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: SSE is part of x86_64, and the address is valid.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(item as *const T as *const i8) };
+    }
+
+    #[cfg(not(all(
+        feature = "optimization",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    let _ = (slice, index);
+}

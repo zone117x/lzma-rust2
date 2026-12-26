@@ -1,6 +1,6 @@
 use alloc::{vec, vec::Vec};
 
-use super::LzEncoder;
+use super::{LzEncoder, prefetch};
 
 const HASH2_SIZE: u32 = 1 << 10;
 const HASH2_MASK: u32 = HASH2_SIZE - 1;
@@ -93,6 +93,28 @@ impl Hash234 {
 
     pub(crate) fn get_hash4_pos(&self) -> i32 {
         self.hash4_table[self.hash4_value as usize]
+    }
+
+    /// The slot of the four bytes at the start of `buf` in the table of `hash4_pos_at`.
+    #[inline(always)]
+    fn hash4_slot(&self, buf: &[u8; 4]) -> usize {
+        let hash = CRC_TABLE[buf[0] as usize]
+            ^ (buf[1] as u32)
+            ^ ((buf[2] as u32) << 8)
+            ^ (CRC_TABLE[buf[3] as usize] << 5);
+        (hash & self.hash4_mask) as usize
+    }
+
+    /// Fetches the slot of the four bytes in `buf` into the cache.
+    #[inline(always)]
+    pub(crate) fn prefetch_hash4(&self, buf: &[u8; 4]) {
+        prefetch(&self.hash4_table, self.hash4_slot(buf));
+    }
+
+    /// The last position so far of the four bytes in `buf`.
+    #[inline(always)]
+    pub(crate) fn hash4_pos_at(&self, buf: &[u8; 4]) -> i32 {
+        self.hash4_table[self.hash4_slot(buf)]
     }
 
     pub(crate) fn update_tables(&mut self, pos: i32) {

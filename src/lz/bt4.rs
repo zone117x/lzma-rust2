@@ -1,6 +1,6 @@
 use alloc::{vec, vec::Vec};
 
-use super::{LzEncoder, MatchFind, Matches, extend_match, hash234::Hash234};
+use super::{LzEncoder, MatchFind, Matches, extend_match, hash234::Hash234, prefetch};
 
 /// Binary Tree with 4-byte matching
 pub(crate) struct Bt4 {
@@ -11,6 +11,11 @@ pub(crate) struct Bt4 {
     cyclic_pos: i32,
     lz_pos: i32,
 }
+
+/// How many positions ahead the slot in the hash table is fetched, and the first node of the
+/// tree, once the slot is there.
+const HASH_AHEAD: usize = 16;
+const TREE_AHEAD: usize = 8;
 
 const MAX_POS: i32 = 0x7FFFFFFF;
 
@@ -72,6 +77,38 @@ impl Bt4 {
         avail
     }
 
+    /// Fetches what the walk from `current_match` begins with into the cache: its children
+    /// and the bytes from `len` on.
+    #[inline(always)]
+    fn prefetch_match(&self, buf: &[u8], read_pos: i32, len: i32, current_match: i32) {
+        let delta = self.lz_pos - current_match;
+        if delta < self.cyclic_size {
+            let wrap = if delta > self.cyclic_pos {
+                self.cyclic_size
+            } else {
+                0
+            };
+            prefetch(&self.tree, sh_left(self.cyclic_pos - delta + wrap) as usize);
+            prefetch(buf, (read_pos + len - delta) as usize);
+        }
+    }
+
+    /// Fetches what the search at the next positions begins with into the cache.
+    #[inline(always)]
+    fn prefetch_ahead(&self, encoder: &super::LzEncoderData) {
+        let ahead = |by: usize| {
+            let at = encoder.read_pos as usize + by;
+            encoder.buf.get(at..)?.first_chunk::<4>()
+        };
+        if let Some(bytes) = ahead(HASH_AHEAD) {
+            self.hash.prefetch_hash4(bytes);
+        }
+        if let Some(bytes) = ahead(TREE_AHEAD) {
+            let current_match = self.hash.hash4_pos_at(bytes);
+            self.prefetch_match(&encoder.buf, encoder.read_pos, 0, current_match);
+        }
+    }
+
     fn skip(
         &mut self,
         encoder: &mut super::LzEncoderData,
@@ -80,17 +117,19 @@ impl Bt4 {
     ) {
         let mut depth = self.depth_limit;
 
-        let mut ptr0 = sh_left(self.cyclic_pos) + 1;
-        let mut ptr1 = sh_left(self.cyclic_pos);
-        let mut len0 = 0;
-        let mut len1 = 0;
+        // Where the next node that sorts behind and before the current bytes is to be linked,
+        // and how many bytes the last one of each kind has in common with them. Indexed by the
+        // outcome of the comparison, which no branch predictor can tell in advance.
+        let node = sh_left(self.cyclic_pos);
+        let mut links = [node + 1, node];
+        let mut lens = [0; 2];
 
         loop {
             let delta = self.lz_pos - current_match;
 
             if depth == 0 || delta >= self.cyclic_size {
-                self.tree[ptr0 as usize] = 0;
-                self.tree[ptr1 as usize] = 0;
+                self.tree[links[0] as usize] = 0;
+                self.tree[links[1] as usize] = 0;
                 return;
             }
             depth -= 1;
@@ -98,38 +137,28 @@ impl Bt4 {
             let pair_selector = self.cyclic_size * ((delta > self.cyclic_pos) as i32);
             let pair = sh_left(self.cyclic_pos - delta + pair_selector);
 
-            let mut len = len0.min(len1);
+            let mut len = lens[0].min(lens[1]);
 
-            if encoder.get_byte_by_pos(encoder.read_pos + len - delta)
-                == encoder.get_byte_by_pos(encoder.read_pos + len)
-            {
-                // No need to look for longer matches than niceLenLimit
-                // because we only are updating the tree, not returning
-                // matches found to the caller.
-                loop {
-                    len += 1;
-                    if len == nice_len_limit {
-                        self.tree[ptr1 as usize] = self.tree[pair as usize];
-                        self.tree[ptr0 as usize] = self.tree[pair as usize + 1];
-                        return;
-                    }
-                    if encoder.get_byte(len as _, delta as _) != encoder.get_byte(len as _, 0) {
-                        break;
-                    }
-                }
+            // Which child comes next is known when the bytes are there: fetch both.
+            let children = [self.tree[pair as usize], self.tree[pair as usize + 1]];
+            self.prefetch_match(&encoder.buf, encoder.read_pos, len, children[0]);
+            self.prefetch_match(&encoder.buf, encoder.read_pos, len, children[1]);
+
+            // No need to look for longer matches than niceLenLimit
+            // because we only are updating the tree, not returning
+            // matches found to the caller.
+            len = extend_match(&encoder.buf, encoder.read_pos, len, delta, nice_len_limit);
+            if len == nice_len_limit {
+                self.tree[links[1] as usize] = children[0];
+                self.tree[links[0] as usize] = children[1];
+                return;
             }
 
-            if encoder.get_byte(len as _, delta) < encoder.get_byte(len as _, 0) {
-                self.tree[ptr1 as usize] = current_match;
-                ptr1 = pair + 1;
-                current_match = self.tree[ptr1 as usize];
-                len1 = len;
-            } else {
-                self.tree[ptr0 as usize] = current_match;
-                ptr0 = pair;
-                current_match = self.tree[ptr0 as usize];
-                len0 = len;
-            }
+            let side = (encoder.get_byte(len, delta) < encoder.get_byte(len, 0)) as usize;
+            self.tree[links[side] as usize] = current_match;
+            links[side] = pair + side as i32;
+            current_match = children[side];
+            lens[side] = len;
         }
     }
 }
@@ -152,6 +181,7 @@ impl MatchFind for Bt4 {
             }
         }
 
+        self.prefetch_ahead(encoder);
         self.hash.calc_hashes(encoder.read_buffer());
         let mut delta2 = self.lz_pos - self.hash.get_hash2_pos();
         let delta3 = self.lz_pos - self.hash.get_hash3_pos();
@@ -216,10 +246,12 @@ impl MatchFind for Bt4 {
         }
         let mut depth = self.depth_limit;
 
-        let mut ptr0 = sh_left(self.cyclic_pos) + 1;
-        let mut ptr1 = sh_left(self.cyclic_pos);
-        let mut len0 = 0;
-        let mut len1 = 0;
+        // Where the next node that sorts behind and before the current bytes is to be linked,
+        // and how many bytes the last one of each kind has in common with them. Indexed by the
+        // outcome of the comparison, which no branch predictor can tell in advance.
+        let node = sh_left(self.cyclic_pos);
+        let mut links = [node + 1, node];
+        let mut lens = [0; 2];
 
         loop {
             let delta = self.lz_pos - current_match;
@@ -228,8 +260,8 @@ impl MatchFind for Bt4 {
             // if the distance of the potential match exceeds the
             // dictionary size.
             if depth == 0 || delta >= self.cyclic_size {
-                self.tree[ptr0 as usize] = 0;
-                self.tree[ptr1 as usize] = 0;
+                self.tree[links[0] as usize] = 0;
+                self.tree[links[1] as usize] = 0;
                 return;
             }
             depth -= 1;
@@ -237,7 +269,12 @@ impl MatchFind for Bt4 {
             let pair_selector = self.cyclic_size * ((delta > self.cyclic_pos) as i32);
             let pair = sh_left(self.cyclic_pos - delta + pair_selector);
 
-            let mut len = len0.min(len1);
+            let mut len = lens[0].min(lens[1]);
+
+            // Which child comes next is known when the bytes are there: fetch both.
+            let children = [self.tree[pair as usize], self.tree[pair as usize + 1]];
+            self.prefetch_match(&encoder.buf, encoder.read_pos, len, children[0]);
+            self.prefetch_match(&encoder.buf, encoder.read_pos, len, children[1]);
 
             len = extend_match(
                 encoder.buf.as_slice(),
@@ -256,23 +293,17 @@ impl MatchFind for Bt4 {
                 matches.count += 1;
 
                 if len >= nice_len_limit {
-                    self.tree[ptr1 as usize] = self.tree[pair as usize];
-                    self.tree[ptr0 as usize] = self.tree[pair as usize + 1];
+                    self.tree[links[1] as usize] = children[0];
+                    self.tree[links[0] as usize] = children[1];
                     return;
                 }
             }
 
-            if (encoder.get_byte(len, delta)) < (encoder.get_byte(len, 0)) {
-                self.tree[ptr1 as usize] = current_match;
-                ptr1 = pair + 1;
-                current_match = self.tree[ptr1 as usize];
-                len1 = len;
-            } else {
-                self.tree[ptr0 as usize] = current_match;
-                ptr0 = pair;
-                current_match = self.tree[ptr0 as usize];
-                len0 = len;
-            }
+            let side = (encoder.get_byte(len, delta) < encoder.get_byte(len, 0)) as usize;
+            self.tree[links[side] as usize] = current_match;
+            links[side] = pair + side as i32;
+            current_match = children[side];
+            lens[side] = len;
         }
     }
 
@@ -293,6 +324,7 @@ impl MatchFind for Bt4 {
                 nice_len_limit = avail;
             }
 
+            self.prefetch_ahead(encoder);
             self.hash.calc_hashes(encoder.read_buffer());
             let current_match = self.hash.get_hash4_pos();
             self.hash.update_tables(self.lz_pos);

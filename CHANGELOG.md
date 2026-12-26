@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of 7-Zip's `LzmaDec.c`. Other targets keep the decoder they had.
 - A match shorter than sixteen bytes whose source lies a word or more from its destination in the window is copied as
   one masked word rather than through `memcpy`, on every target.
+- The BT4 match finder fetches the nodes of its tree and the slots of its hash table into the cache before it needs
+  them, with the `optimization` feature on aarch64 and x86_64, and picks the next node without a branch. The output is
+  the same.
 
 ### Fixed
 
