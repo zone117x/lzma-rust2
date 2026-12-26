@@ -348,6 +348,8 @@ impl<W: Write> Lzma2Writer<W> {
             )?;
             uncompressed_size -= chunk_size;
             self.dict_reset_needed = false;
+            // The stored chunk has reset the dictionary, and the next one may refer to its data.
+            self.force_independent_chunk = false;
         }
         self.state_reset_needed = true;
         Ok(())

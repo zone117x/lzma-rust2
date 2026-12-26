@@ -1326,3 +1326,45 @@ fn decoder_memory_usage_covers_the_allocations() {
         assert!(lc + lp < 8 || peak * 10 > usage * 9);
     }
 }
+
+/// A chunk that starts with data that does not compress is stored, and the stored chunk resets
+/// the dictionary. The next compressed chunk must not reset it again, because its matches reach
+/// back into the stored data.
+#[test]
+fn lzma2_chunk_starting_with_stored_data_resets_the_dictionary_once() {
+    const DICT_SIZE: u32 = 512 * 1024;
+
+    let mut state = 1u32;
+    let mut noise = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 24) as u8
+            })
+            .collect()
+    };
+
+    // The second chunk starts in the first noise, and the second noise repeats it.
+    let repeated = noise(300_000);
+    let mut data = vec![b'a'; DICT_SIZE as usize + 50_000];
+    data.extend_from_slice(&repeated);
+    data.extend_from_slice(&repeated);
+
+    let mut options = Lzma2Options::with_preset(1);
+    options.lzma_options.dict_size = DICT_SIZE;
+    options.set_chunk_size(NonZeroU64::new(u64::from(DICT_SIZE)));
+
+    let mut writer = Lzma2Writer::new(Vec::new(), options);
+    for part in data.chunks(8192) {
+        writer.write_all(part).unwrap();
+    }
+    let compressed = writer.finish().unwrap();
+
+    let mut decoded = Vec::new();
+    Lzma2Reader::new(compressed.as_slice(), DICT_SIZE, None)
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert!(decoded == data);
+}

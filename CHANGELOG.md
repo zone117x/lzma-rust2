@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was, so the stream decoded to the wrong bytes.
 - `Lzma2Reader` reports an error again on every later read. A stream that ended inside the header of its first LZMA chunk
   sent the next read into an endless loop.
+- `Lzma2Writer` with a chunk size resets the dictionary only once in a chunk that starts with data that does not
+  compress. The second reset cut off data that later matches refer to, so the stream could not be decoded.
 
 ## 0.27.0 - 2026-12-20
 
