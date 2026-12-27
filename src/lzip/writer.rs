@@ -9,6 +9,7 @@ use crate::{
     crc::Crc32,
     enc::{LzmaOptions, LzmaWriter},
     error_invalid_data,
+    lz::Crew,
 };
 
 /// Options for LZIP compression.
@@ -47,11 +48,17 @@ pub struct LzipWriter<W: Write> {
     uncompressed_size: u64,
     member_start_pos: u64,
     current_member_uncompressed_size: u64,
+    crew: Option<Crew>,
 }
 
 impl<W: Write> LzipWriter<W> {
     /// Create a new LZIP writer with the given options.
     pub fn new(inner: W, options: LzipOptions) -> Self {
+        Self::with_crew(inner, options, None)
+    }
+
+    /// A writer for a unit of a writer for several threads, whose crew searches the matches.
+    pub(crate) fn with_crew(inner: W, options: LzipOptions, crew: Option<Crew>) -> Self {
         let mut options = options;
 
         // Overwrite with LZMA-302eos defaults.
@@ -79,6 +86,7 @@ impl<W: Write> LzipWriter<W> {
             uncompressed_size: 0,
             member_start_pos: 0,
             current_member_uncompressed_size: 0,
+            crew,
         }
     }
 
@@ -135,8 +143,11 @@ impl<W: Write> LzipWriter<W> {
 
         let counting_writer = CountingWriter::new(writer);
 
-        let lzma_writer =
-            LzmaWriter::new_no_header(counting_writer, &self.options.lzma_options, true)?;
+        let lzma_writer = LzmaWriter::with_crew(
+            counting_writer,
+            &self.options.lzma_options,
+            self.crew.as_ref(),
+        )?;
 
         self.lzma_writer = Some(lzma_writer);
         self.header_written = true;

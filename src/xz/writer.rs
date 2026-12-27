@@ -10,6 +10,7 @@ use crate::{
     enc::{Lzma2Writer, LzmaOptions},
     error_invalid_data, error_invalid_input,
     filter::{FilterConfig, FilterType, bcj::BcjWriter, delta::DeltaWriter},
+    lz::Crew,
 };
 
 pub(super) enum FilterWriter<W: Write> {
@@ -59,6 +60,7 @@ impl<W: Write> FilterWriter<W> {
         inner: CountingWriter<W>,
         filters: &[FilterConfig],
         lzma_options: &LzmaOptions,
+        crew: Option<&Crew>,
     ) -> Result<Self> {
         let mut chain_writer = FilterWriter::Counting(inner);
 
@@ -108,7 +110,11 @@ impl<W: Write> FilterWriter<W> {
                         lzma_options: lzma_options.clone(),
                         ..Default::default()
                     };
-                    FilterWriter::lzma2(Lzma2Writer::new(Box::new(chain_writer), options))
+                    FilterWriter::lzma2(Lzma2Writer::with_crew(
+                        Box::new(chain_writer),
+                        options,
+                        crew.cloned(),
+                    ))
                 }
             };
         }
@@ -348,6 +354,7 @@ impl<W: Write> XzWriter<W> {
             counting_writer,
             &self.options.filters,
             &self.options.lzma_options,
+            None,
         )?;
 
         self.block_uncompressed_size = 0;

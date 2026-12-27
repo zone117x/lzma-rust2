@@ -1,14 +1,15 @@
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec};
 
 use super::{
-    MATCH_LEN_MAX, MATCH_LEN_MIN, REPS,
+    DIST_STATES, MATCH_LEN_MAX, MATCH_LEN_MIN, REPS,
     encoder::{LzmaEncoder, LzmaEncoderTrait},
+    get_dist_state,
     lz::{LzEncoder, MfType},
     state::State,
 };
 
 pub(crate) struct NormalEncoderMode {
-    opts: Vec<Optimum>,
+    opts: Box<[Optimum; NormalEncoderMode::OPTS as usize]>,
     opt_cur: usize,
     opt_end: usize,
 }
@@ -31,8 +32,9 @@ impl NormalEncoderMode {
     }
 
     pub(crate) fn new() -> Self {
+        let opts = vec![Optimum::default(); Self::OPTS as usize].into_boxed_slice();
         Self {
-            opts: vec![Optimum::default(); Self::OPTS as usize],
+            opts: opts.try_into().expect("the length is that of the array"),
             opt_cur: 0,
             opt_end: 0,
         }
@@ -41,27 +43,27 @@ impl NormalEncoderMode {
     fn convert_opts(&mut self, encoder: &mut LzmaEncoder) -> usize {
         self.opt_end = self.opt_cur;
 
-        let mut opt_prev = self.opts[self.opt_cur].opt_prev;
+        let mut opt_prev = self.opts[self.opt_cur].opt_prev as usize;
 
         loop {
             let opt_index = self.opt_cur;
 
             if self.opts[opt_index].prev1_is_literal {
-                self.opts[opt_prev].opt_prev = self.opt_cur;
+                self.opts[opt_prev].opt_prev = self.opt_cur as u32;
                 self.opts[opt_prev].back_prev = -1;
                 self.opt_cur = opt_prev;
                 opt_prev -= 1;
 
                 if self.opts[opt_index].has_prev2 {
-                    self.opts[opt_prev].opt_prev = opt_prev + 1;
+                    self.opts[opt_prev].opt_prev = opt_prev as u32 + 1;
                     self.opts[opt_prev].back_prev = self.opts[opt_index].back_prev2;
                     self.opt_cur = opt_prev;
-                    opt_prev = self.opts[opt_index].opt_prev2;
+                    opt_prev = self.opts[opt_index].opt_prev2 as usize;
                 }
             }
 
-            let temp = self.opts[opt_prev].opt_prev;
-            self.opts[opt_prev].opt_prev = self.opt_cur;
+            let temp = self.opts[opt_prev].opt_prev as usize;
+            self.opts[opt_prev].opt_prev = self.opt_cur as u32;
             self.opt_cur = opt_prev;
             opt_prev = temp;
             if self.opt_cur == 0 {
@@ -69,85 +71,90 @@ impl NormalEncoderMode {
             }
         }
 
-        self.opt_cur = self.opts[0].opt_prev;
+        self.opt_cur = self.opts[0].opt_prev as usize;
         encoder.data.back = self.opts[self.opt_cur].back_prev;
         self.opt_cur
     }
 
-    fn update_opt_state_and_reps(&mut self) {
-        let mut opt_prev = self.opts[self.opt_cur].opt_prev;
-        debug_assert!(opt_prev < self.opt_cur);
+    /// Lets `opts` reach to `end` at least.
+    #[inline(always)]
+    fn extend_opts(&mut self, end: usize) {
+        while self.opt_end < end {
+            self.opt_end += 1;
+            self.opts[self.opt_end].reset();
+        }
+    }
 
-        if self.opts[self.opt_cur].prev1_is_literal {
+    /// Works out the state and the repeated distances at the current byte, for the cheapest way
+    /// that leads to it.
+    fn update_opt_state_and_reps(&mut self) {
+        let cur = &self.opts[self.opt_cur];
+        let mut opt_prev = cur.opt_prev as usize;
+        debug_assert!(opt_prev < self.opt_cur);
+        let mut state;
+
+        if cur.prev1_is_literal {
             opt_prev -= 1;
 
-            if self.opts[self.opt_cur].has_prev2 {
-                let state = self.opts[self.opts[self.opt_cur].opt_prev2].state;
-                self.opts[self.opt_cur].state.set(state);
-                if self.opts[self.opt_cur].back_prev2 < REPS as i32 {
-                    self.opts[self.opt_cur].state.update_long_rep();
+            if cur.has_prev2 {
+                state = self.opts[cur.opt_prev2 as usize].state;
+                if cur.back_prev2 < REPS as i32 {
+                    state.update_long_rep();
                 } else {
-                    self.opts[self.opt_cur].state.update_match();
+                    state.update_match();
                 }
             } else {
-                let state = self.opts[opt_prev].state;
-                self.opts[self.opt_cur].state.set(state);
+                state = self.opts[opt_prev].state;
             }
 
-            self.opts[self.opt_cur].state.update_literal();
+            state.update_literal();
         } else {
-            let state = self.opts[opt_prev].state;
-            self.opts[self.opt_cur].state.set(state);
+            state = self.opts[opt_prev].state;
         }
 
+        let mut reps;
         if opt_prev == self.opt_cur - 1 {
             // Must be either a short rep or a literal.
-            debug_assert!(
-                self.opts[self.opt_cur].back_prev == 0 || self.opts[self.opt_cur].back_prev == -1
-            );
+            debug_assert!(cur.back_prev == 0 || cur.back_prev == -1);
 
-            if self.opts[self.opt_cur].back_prev == 0 {
-                self.opts[self.opt_cur].state.update_short_rep();
+            if cur.back_prev == 0 {
+                state.update_short_rep();
             } else {
-                self.opts[self.opt_cur].state.update_literal();
+                state.update_literal();
             }
 
-            self.opts[self.opt_cur].reps = self.opts[opt_prev].reps;
+            reps = self.opts[opt_prev].reps;
         } else {
             let back;
-            if self.opts[self.opt_cur].prev1_is_literal && self.opts[self.opt_cur].has_prev2 {
-                opt_prev = self.opts[self.opt_cur].opt_prev2;
-                back = self.opts[self.opt_cur].back_prev2;
-                self.opts[self.opt_cur].state.update_long_rep();
+            if cur.prev1_is_literal && cur.has_prev2 {
+                opt_prev = cur.opt_prev2 as usize;
+                back = cur.back_prev2;
+                state.update_long_rep();
             } else {
-                back = self.opts[self.opt_cur].back_prev;
+                back = cur.back_prev;
                 if back < REPS as i32 {
-                    self.opts[self.opt_cur].state.update_long_rep();
+                    state.update_long_rep();
                 } else {
-                    self.opts[self.opt_cur].state.update_match();
+                    state.update_match();
                 }
             }
 
+            reps = self.opts[opt_prev].reps;
             if back < REPS as i32 {
-                self.opts[self.opt_cur].reps[0] = self.opts[opt_prev].reps[back as usize];
-
-                for rep in 1..=back as usize {
-                    self.opts[self.opt_cur].reps[rep] = self.opts[opt_prev].reps[rep - 1];
-                }
-                for rep in (back as usize + 1)..REPS {
-                    self.opts[self.opt_cur].reps[rep] = self.opts[opt_prev].reps[rep];
-                }
+                reps[..=back as usize].rotate_right(1);
             } else {
-                self.opts[self.opt_cur].reps[0] = back - REPS as i32;
-                let tmp: [i32; REPS] = self.opts[opt_prev].reps;
-                self.opts[self.opt_cur].reps[1..].copy_from_slice(&tmp[..3]);
+                reps = [back - REPS as i32, reps[0], reps[1], reps[2]];
             }
         }
+
+        let cur = &mut self.opts[self.opt_cur];
+        cur.state = state;
+        cur.reps = reps;
     }
 
     fn calc1_byte_prices(
         &mut self,
-        encoder: &mut LzmaEncoder,
+        encoder: &LzmaEncoder,
         pos: u32,
         pos_state: u32,
         avail: i32,
@@ -155,38 +162,32 @@ impl NormalEncoderMode {
     ) {
         // This will be set to true if using a literal or a short rep.
         let mut next_is_byte = false;
+        let opt_cur = self.opt_cur;
+        let cur = &self.opts[opt_cur];
+        let (state, rep0, cur_price) = (cur.state, cur.reps[0], cur.price);
         let cur_byte = encoder.lz.get_byte_backward(0);
-        let match_byte = encoder
-            .lz
-            .get_byte_backward(self.opts[self.opt_cur].reps[0] + 1);
+        let match_byte = encoder.lz.get_byte_backward(rep0 + 1);
+        let next = &mut self.opts[opt_cur + 1];
 
         // Try a literal.
-        let literal_price = self.opts[self.opt_cur].price
+        let literal_price = cur_price
             + encoder.literal_encoder.get_price(
                 encoder,
                 cur_byte as _,
                 match_byte as _,
                 encoder.lz.get_byte_backward(1) as _,
                 pos,
-                &self.opts[self.opt_cur].state,
+                &state,
             );
-        if literal_price < self.opts[self.opt_cur + 1].price {
-            self.opts[self.opt_cur + 1].set1(literal_price, self.opt_cur, -1);
+        if literal_price < next.price {
+            next.set1(literal_price, opt_cur, -1);
             next_is_byte = true;
         }
-        let mut next_state = State::new();
         // Try a short rep.
-        if match_byte == cur_byte
-            && (self.opts[self.opt_cur + 1].opt_prev == self.opt_cur
-                || self.opts[self.opt_cur + 1].back_prev != 0)
-        {
-            let short_rep_price = encoder.get_short_rep_price(
-                any_rep_price,
-                &self.opts[self.opt_cur].state,
-                pos_state,
-            );
-            if short_rep_price <= self.opts[self.opt_cur + 1].price {
-                self.opts[self.opt_cur + 1].set1(short_rep_price, self.opt_cur, 0);
+        if match_byte == cur_byte && (next.opt_prev as usize == opt_cur || next.back_prev != 0) {
+            let short_rep_price = encoder.get_short_rep_price(any_rep_price, &state, pos_state);
+            if short_rep_price <= next.price {
+                next.set1(short_rep_price, opt_cur, 0);
                 next_is_byte = true;
             }
         }
@@ -195,24 +196,19 @@ impl NormalEncoderMode {
         // try literal + long rep0.
         if !next_is_byte && match_byte != cur_byte && avail > MATCH_LEN_MIN as i32 {
             let len_limit = (encoder.data.nice_len as i32).min(avail - 1);
-            let len = encoder
-                .lz
-                .get_match_len2(1, self.opts[self.opt_cur].reps[0], len_limit);
+            let len = encoder.lz.get_match_len2(1, rep0, len_limit);
 
             if len >= MATCH_LEN_MIN as u32 {
-                next_state.set(self.opts[self.opt_cur].state);
+                let mut next_state = state;
                 next_state.update_literal();
                 let next_pos_state = (pos + 1) & encoder.coder.pos_mask;
                 let price = literal_price
                     + encoder.get_long_rep_and_len_price(0, len, &next_state, next_pos_state);
 
-                let i = self.opt_cur + 1 + len as usize;
-                while self.opt_end < i {
-                    self.opt_end += 1;
-                    self.opts[self.opt_end].reset();
-                }
+                let i = opt_cur + 1 + len as usize;
+                self.extend_opts(i);
                 if price < self.opts[i].price {
-                    self.opts[i].set2(price, self.opt_cur, 0);
+                    self.opts[i].set2(price, opt_cur, 0);
                 }
             }
         }
@@ -220,103 +216,103 @@ impl NormalEncoderMode {
 
     fn calc_long_rep_prices(
         &mut self,
-        encoder: &mut LzmaEncoder,
+        encoder: &LzmaEncoder,
         pos: u32,
         pos_state: u32,
         avail: i32,
         any_rep_price: u32,
     ) -> usize {
         let mut start_len = MATCH_LEN_MIN;
-        let len_limit = avail.min(encoder.data.nice_len as i32);
-        let mut next_state = State::new();
+        let nice_len = encoder.data.nice_len as i32;
+        let len_limit = avail.min(nice_len);
+        let opt_cur = self.opt_cur;
+        let (state, reps) = (self.opts[opt_cur].state, self.opts[opt_cur].reps);
 
-        for rep in 0..REPS {
-            let len = encoder.lz.get_match_len_fast_reject::<MATCH_LEN_MIN>(
-                self.opts[self.opt_cur].reps[rep],
-                len_limit,
-            );
+        for (rep, &dist) in reps.iter().enumerate() {
+            let len = encoder
+                .lz
+                .get_match_len_fast_reject::<MATCH_LEN_MIN>(dist, len_limit);
 
             if len < MATCH_LEN_MIN {
                 continue;
             }
 
-            while self.opt_end < self.opt_cur + len {
-                self.opt_end += 1;
-                self.opts[self.opt_end].reset();
-            }
+            self.extend_opts(opt_cur + len);
 
-            let long_rep_price = encoder.get_long_rep_price(
-                any_rep_price,
-                rep as u32,
-                &self.opts[self.opt_cur].state,
-                pos_state,
-            );
+            let long_rep_price =
+                encoder.get_long_rep_price(any_rep_price, rep as u32, &state, pos_state);
 
-            // i=len;i>=MATCH_LEN_MIN;--i
-            for i in (MATCH_LEN_MIN..=len).rev() {
-                let price =
-                    long_rep_price + encoder.rep_len_encoder.get_price(i, pos_state as usize);
-                if price < self.opts[self.opt_cur + i].price {
-                    self.opts[self.opt_cur + i].set1(price, self.opt_cur, rep as i32);
+            let len_prices = encoder.rep_len_encoder.prices(pos_state as usize);
+            let targets = &mut self.opts[opt_cur + MATCH_LEN_MIN..=opt_cur + len];
+            for (target, &len_price) in targets.iter_mut().zip(len_prices) {
+                let price = long_rep_price + len_price;
+                if price < target.price {
+                    target.set1(price, opt_cur, rep as i32);
                 }
             }
 
             if rep == 0 {
                 start_len = len + 1;
             }
-            let len2_limit = i32::min(encoder.data.nice_len as i32, avail - len as i32 - 1);
-            // debug_assert!(
-            //     len2_limit >= 0,
-            //     "len2_limit>=0, len2_limit={}, avail={}, len={}",
-            //     len2_limit,
-            //     avail,
-            //     len
-            // );
-            let len2 = encoder.lz.get_match_len2(
-                len as i32 + 1,
-                self.opts[self.opt_cur].reps[rep],
-                len2_limit,
+
+            // Try long rep + literal + rep0.
+            let mut next_state = state;
+            next_state.update_long_rep();
+            let price = long_rep_price + len_prices[len - MATCH_LEN_MIN];
+            self.try_literal_and_rep0(
+                encoder, pos, avail, len, dist, rep as i32, price, next_state,
             );
-
-            if len2 >= MATCH_LEN_MIN as u32 {
-                // Rep
-                let mut price =
-                    long_rep_price + encoder.rep_len_encoder.get_price(len, pos_state as _);
-                next_state.set(self.opts[self.opt_cur].state);
-                next_state.update_long_rep();
-
-                // Literal
-                let cur_byte = encoder.lz.get_byte(len as _, 0);
-                let match_byte = encoder
-                    .lz
-                    .get_byte(len as _, self.opts[self.opt_cur].reps[rep] + 1);
-                let prev_byte = encoder.lz.get_byte(len as _, 1);
-                price += encoder.literal_encoder.get_price(
-                    encoder,
-                    cur_byte as u32,
-                    match_byte as u32,
-                    prev_byte as u32,
-                    pos + len as u32,
-                    &next_state,
-                );
-                next_state.update_literal();
-
-                // Rep0
-                let next_pos_state = (pos + len as u32 + 1) & encoder.coder.pos_mask;
-                price += encoder.get_long_rep_and_len_price(0, len2, &next_state, next_pos_state);
-
-                let i = self.opt_cur + len + 1 + len2 as usize;
-                while self.opt_end < i {
-                    self.opt_end += 1;
-                    self.opts[self.opt_end].reset();
-                }
-                if price < self.opts[i].price {
-                    self.opts[i].set3(price, self.opt_cur, rep as _, len, 0);
-                }
-            }
         }
 
         start_len
+    }
+
+    /// Tries a literal and a match at the distance `dist` behind a match of `len` bytes at the
+    /// same distance, which is `back` in `opts` and costs `price`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn try_literal_and_rep0(
+        &mut self,
+        encoder: &LzmaEncoder,
+        pos: u32,
+        avail: i32,
+        len: usize,
+        dist: i32,
+        back: i32,
+        mut price: u32,
+        mut next_state: State,
+    ) {
+        let forward = len as i32;
+        let len2_limit = i32::min(encoder.data.nice_len as i32, avail - forward - 1);
+        let len2 = encoder.lz.get_match_len2(forward + 1, dist, len2_limit);
+        if len2 < MATCH_LEN_MIN as u32 {
+            return;
+        }
+
+        // Literal
+        let cur_byte = encoder.lz.get_byte(forward, 0) as u32;
+        let match_byte = encoder.lz.get_byte(forward, dist + 1) as u32;
+        let prev_byte = encoder.lz.get_byte(forward, 1) as u32;
+        let next_pos = pos + len as u32;
+        price += encoder.literal_encoder.get_price(
+            encoder,
+            cur_byte,
+            match_byte,
+            prev_byte,
+            next_pos,
+            &next_state,
+        );
+        next_state.update_literal();
+
+        // Rep0
+        let next_pos_state = (next_pos + 1) & encoder.coder.pos_mask;
+        price += encoder.get_long_rep_and_len_price(0, len2, &next_state, next_pos_state);
+
+        let i = self.opt_cur + len + 1 + len2 as usize;
+        self.extend_opts(i);
+        if price < self.opts[i].price {
+            self.opts[i].set3(price, self.opt_cur, back, len, 0);
+        }
     }
 
     fn calc_normal_match_prices(
@@ -326,100 +322,71 @@ impl NormalEncoderMode {
         pos_state: u32,
         avail: i32,
         any_match_price: u32,
-        start_len: u32,
+        start_len: usize,
     ) {
         // If the longest match is so long that it would not fit into
         // the opts array, shorten the matches.
-        {
-            let matches = encoder.lz.matches();
-            if matches.len[matches.count as usize - 1] as i32 > avail {
-                matches.count = 0;
-                while (matches.len[matches.count as usize] as i32) < avail {
-                    matches.count += 1;
-                }
-                let count = matches.count as usize;
-                matches.len[count] = avail as u32;
+        let matches = encoder.lz.matches();
+        if matches.len[matches.count as usize - 1] as i32 > avail {
+            matches.count = 0;
+            while (matches.len[matches.count as usize] as i32) < avail {
                 matches.count += 1;
             }
-
-            if matches.len[matches.count as usize - 1] < start_len {
-                return;
-            }
-            while self.opt_end < self.opt_cur + matches.len[matches.count as usize - 1] as usize {
-                self.opt_end += 1;
-                self.opts[self.opt_end].reset();
-            }
+            let count = matches.count as usize;
+            matches.len[count] = avail as u32;
+            matches.count += 1;
         }
-        let normal_match_price =
-            encoder.get_normal_match_price(any_match_price, &self.opts[self.opt_cur].state);
 
-        let mut _match = 0;
-        while start_len > encoder.lz.matches().len[_match] {
-            _match += 1;
+        let encoder = &*encoder;
+        let count = encoder.lz.matches.count as usize;
+        let lens = &encoder.lz.matches.len[..count];
+        let dists = &encoder.lz.matches.dist[..count];
+        let len_longest = lens[count - 1] as usize;
+        if len_longest < start_len {
+            return;
         }
+        let opt_cur = self.opt_cur;
+        self.extend_opts(opt_cur + len_longest);
+        let state = self.opts[opt_cur].state;
+        let normal_match_price = encoder.get_normal_match_price(any_match_price, &state);
+        let mut next_state = state;
+        next_state.update_match();
+
+        let len_prices = encoder.match_len_encoder.prices(pos_state as usize);
         let mut len = start_len;
-        let mut next_state = State::new();
-        loop {
-            let dist = encoder.lz.matches().dist[_match];
-
-            // Calculate the price of a match of len bytes from the nearest
-            // possible distance.
-            let match_and_len_price =
-                encoder.get_match_and_len_price(normal_match_price, dist as _, len, pos_state);
-            if match_and_len_price < self.opts[self.opt_cur + len as usize].price {
-                self.opts[self.opt_cur + len as usize].set1(
-                    match_and_len_price,
-                    self.opt_cur,
-                    dist + REPS as i32,
-                );
-            }
-            if len != encoder.lz.matches().len[_match] {
-                len += 1;
+        for (&match_len, &dist) in lens.iter().zip(dists) {
+            let match_len = match_len as usize;
+            if match_len < len {
                 continue;
             }
 
-            // Try match + literal + rep0. First get the length of the rep0.
-            let len2_limit = i32::min(encoder.data.nice_len as i32, avail - len as i32 - 1);
-            let len2 = encoder.lz.get_match_len2(len as i32 + 1, dist, len2_limit);
-
-            if len2 >= MATCH_LEN_MIN as _ {
-                next_state.set(self.opts[self.opt_cur].state);
-                next_state.update_match();
-
-                // Literal
-                let cur_byte = encoder.lz.get_byte(len as _, 0) as u32;
-                let match_byte = encoder.lz.get_byte(len as _, dist + 1) as u32;
-                let prev_byte = encoder.lz.get_byte(len as _, 1) as u32;
-                let mut price = match_and_len_price
-                    + encoder.literal_encoder.get_price(
-                        encoder,
-                        cur_byte,
-                        match_byte,
-                        prev_byte,
-                        pos + len,
-                        &next_state,
-                    );
-                next_state.update_literal();
-
-                // Rep0
-                let next_pos_state = (pos + len + 1) & encoder.coder.pos_mask;
-                price += encoder.get_long_rep_and_len_price(0, len2, &next_state, next_pos_state);
-
-                let i = self.opt_cur + len as usize + 1 + len2 as usize;
-                while self.opt_end < i {
-                    self.opt_end += 1;
-                    self.opts[self.opt_end].reset();
+            // Calculate the prices of matches of up to match_len bytes from the nearest
+            // possible distance.
+            let dist_prices = encoder.get_dist_prices(dist as u32);
+            let targets = &mut self.opts[opt_cur + len..=opt_cur + match_len];
+            let costs = &len_prices[len - MATCH_LEN_MIN..=match_len - MATCH_LEN_MIN];
+            let mut price = 0;
+            for (target, &len_price) in targets.iter_mut().zip(costs) {
+                price = normal_match_price
+                    + len_price
+                    + dist_prices[get_dist_state(len as u32) as usize % DIST_STATES];
+                if price < target.price {
+                    target.set1(price, opt_cur, dist + REPS as i32);
                 }
-                if price < self.opts[i].price {
-                    self.opts[i].set3(price, self.opt_cur, dist + REPS as i32, len as usize, 0);
-                }
+                len += 1;
             }
 
-            _match += 1;
-            if _match == encoder.lz.matches().count as usize {
-                break;
-            }
-            len += 1;
+            // Try match + literal + rep0.
+            self.try_literal_and_rep0(
+                encoder,
+                pos,
+                avail,
+                match_len,
+                dist,
+                dist + REPS as i32,
+                price,
+                next_state,
+            );
         }
     }
 }
@@ -431,8 +398,9 @@ impl LzmaEncoderTrait for NormalEncoderMode {
         let pos = encoder.lz.get_pos();
         debug_assert!(pos >= 0);
         if self.opt_cur < self.opt_end {
-            let len = self.opts[self.opt_cur].opt_prev as i32 - self.opt_cur as i32;
-            self.opt_cur = self.opts[self.opt_cur].opt_prev;
+            let next = self.opts[self.opt_cur].opt_prev as usize;
+            let len = next as i32 - self.opt_cur as i32;
+            self.opt_cur = next;
             encoder.data.back = self.opts[self.opt_cur].back_prev;
             debug_assert!(len >= 0);
             return len as u32;
@@ -660,7 +628,7 @@ impl LzmaEncoderTrait for NormalEncoderMode {
                         pos_state,
                         avail as _,
                         any_match_price,
-                        start_len as _,
+                        start_len,
                     );
                 }
             }
@@ -677,48 +645,52 @@ impl LzmaEncoderTrait for NormalEncoderMode {
 
 #[derive(Debug, Default, Clone)]
 struct Optimum {
+    price: u32,
+    /// An index in `opts`, as is `opt_prev2`.
+    opt_prev: u32,
+    back_prev: i32,
+    prev1_is_literal: bool,
+    has_prev2: bool,
     state: State,
     reps: [i32; REPS],
 
-    price: u32,
-    opt_prev: usize,
-    back_prev: i32,
-    prev1_is_literal: bool,
-
-    has_prev2: bool,
-    opt_prev2: usize,
+    opt_prev2: u32,
     back_prev2: i32,
 }
 
 impl Optimum {
     const INFINITY_PRICE: u32 = 1 << 30;
 
+    #[inline(always)]
     fn reset(&mut self) {
         self.price = Self::INFINITY_PRICE;
     }
 
+    #[inline(always)]
     fn set1(&mut self, new_price: u32, opt_cur: usize, back: i32) {
         self.price = new_price;
-        self.opt_prev = opt_cur;
+        self.opt_prev = opt_cur as u32;
         self.back_prev = back;
         self.prev1_is_literal = false;
     }
 
+    #[inline(always)]
     fn set2(&mut self, new_price: u32, opt_cur: usize, back: i32) {
         self.price = new_price;
-        self.opt_prev = opt_cur + 1;
+        self.opt_prev = opt_cur as u32 + 1;
         self.back_prev = back;
         self.prev1_is_literal = true;
         self.has_prev2 = false;
     }
 
+    #[inline(always)]
     fn set3(&mut self, new_price: u32, opt_cur: usize, back2: i32, len2: usize, back: i32) {
         self.price = new_price;
-        self.opt_prev = opt_cur + len2 + 1;
+        self.opt_prev = (opt_cur + len2 + 1) as u32;
         self.back_prev = back;
         self.prev1_is_literal = true;
         self.has_prev2 = true;
-        self.opt_prev2 = opt_cur;
+        self.opt_prev2 = opt_cur as u32;
         self.back_prev2 = back2;
     }
 }

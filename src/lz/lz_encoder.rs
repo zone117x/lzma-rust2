@@ -1,6 +1,10 @@
+#[cfg(feature = "std")]
+use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 use core::ops::Deref;
 
+#[cfg(all(feature = "std", feature = "encoder"))]
+use super::crew::{Crew, CrewBt4, CrewOwner};
 use super::{bt4::Bt4, extend_match, hc4::Hc4};
 use crate::Write;
 
@@ -16,6 +20,8 @@ pub(crate) trait MatchFind {
 pub(crate) enum MatchFinders {
     Hc4(Hc4),
     Bt4(Bt4),
+    #[cfg(all(feature = "std", feature = "encoder"))]
+    CrewBt4(CrewBt4),
 }
 
 impl MatchFind for MatchFinders {
@@ -23,6 +29,8 @@ impl MatchFind for MatchFinders {
         match self {
             MatchFinders::Hc4(m) => m.find_matches(encoder, matches),
             MatchFinders::Bt4(m) => m.find_matches(encoder, matches),
+            #[cfg(all(feature = "std", feature = "encoder"))]
+            MatchFinders::CrewBt4(m) => m.find_matches(encoder, matches),
         }
     }
 
@@ -30,6 +38,8 @@ impl MatchFind for MatchFinders {
         match self {
             MatchFinders::Hc4(m) => m.skip(encoder, len),
             MatchFinders::Bt4(m) => m.skip(encoder, len),
+            #[cfg(all(feature = "std", feature = "encoder"))]
+            MatchFinders::CrewBt4(m) => m.skip(encoder, len),
         }
     }
 }
@@ -54,6 +64,41 @@ impl MfType {
     }
 }
 
+/// The window of an encoder. With `std` other threads can read it while it stays as it is.
+#[derive(Debug, Clone)]
+#[cfg(feature = "std")]
+pub(crate) struct Window(Arc<Vec<u8>>);
+
+#[cfg(not(feature = "std"))]
+pub(crate) struct Window(Vec<u8>);
+
+impl Window {
+    fn new(size: usize) -> Self {
+        let buf = vec![0; size];
+        #[cfg(feature = "std")]
+        let buf = Arc::new(buf);
+        Self(buf)
+    }
+
+    /// The bytes, to be changed. There must be no other handle to the window.
+    fn get_mut(&mut self) -> &mut [u8] {
+        #[cfg(feature = "std")]
+        let buf = Arc::get_mut(&mut self.0).expect("no other thread uses the window");
+        #[cfg(not(feature = "std"))]
+        let buf = &mut self.0;
+        buf
+    }
+}
+
+impl Deref for Window {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 pub(crate) struct LzEncoder {
     pub(crate) data: LzEncoderData,
     pub(crate) matches: Matches,
@@ -65,7 +110,7 @@ pub(crate) struct LzEncoderData {
     pub(crate) keep_size_after: u32,
     pub(crate) match_len_max: u32,
     pub(crate) nice_len: u32,
-    pub(crate) buf: Vec<u8>,
+    pub(crate) buf: Window,
     pub(crate) buf_size: usize,
     pub(crate) buf_limit_u16: usize,
     pub(crate) read_pos: i32,
@@ -73,6 +118,8 @@ pub(crate) struct LzEncoderData {
     pub(crate) finishing: bool,
     pub(crate) write_pos: i32,
     pub(crate) pending_size: u32,
+    /// How much new input there has to be before the encoder goes on.
+    run: i32,
 }
 
 pub(crate) struct Matches {
@@ -145,6 +192,38 @@ impl LzEncoder {
         )
     }
 
+    /// An encoder with a BT4 match finder of `crew`, or of a crew of `threads` threads of its
+    /// own.
+    #[cfg(all(feature = "std", feature = "encoder"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_crew_bt4(
+        dict_size: u32,
+        extra_size_before: u32,
+        extra_size_after: u32,
+        nice_len: u32,
+        match_len_max: u32,
+        depth_limit: i32,
+        threads: u32,
+        crew: Option<&Crew>,
+    ) -> Self {
+        let finder = match crew {
+            Some(crew) => CrewBt4::new(crew, dict_size, nice_len, depth_limit),
+            None => CrewBt4::with_owner(CrewOwner::new(threads), dict_size, nice_len, depth_limit),
+        };
+        let run = finder.run();
+        let mut encoder = Self::new(
+            dict_size,
+            // The last positions before a flush are searched when more input comes.
+            extra_size_before.max(match_len_max),
+            extra_size_after,
+            nice_len,
+            match_len_max,
+            MatchFinders::CrewBt4(finder),
+        );
+        encoder.data.run = run;
+        encoder
+    }
+
     fn new(
         dict_size: u32,
         extra_size_before: u32,
@@ -160,7 +239,7 @@ impl LzEncoder {
             match_len_max,
         );
         let buf_size = buf_size as usize;
-        let buf = vec![0; buf_size];
+        let buf = Window::new(buf_size);
         let buf_limit_u16 = buf_size.checked_sub(size_of::<u16>()).unwrap();
 
         let keep_size_before = extra_size_before + dict_size;
@@ -180,6 +259,7 @@ impl LzEncoder {
                 finishing: false,
                 write_pos: 0,
                 pending_size: 0,
+                run: 0,
             },
             matches: Matches::new(nice_len as usize - 1),
             match_finder,
@@ -196,6 +276,10 @@ impl LzEncoder {
         match &mut self.match_finder {
             MatchFinders::Hc4(finder) => finder.reset(),
             MatchFinders::Bt4(finder) => finder.reset(),
+            #[cfg(all(feature = "std", feature = "encoder"))]
+            MatchFinders::CrewBt4(_) => {
+                unreachable!("an encoder that is used again has a match finder of its own")
+            }
         }
     }
 
@@ -242,15 +326,43 @@ impl LzEncoder {
     }
 
     pub(crate) fn set_finishing(&mut self) {
-        self.data.set_finishing(&mut self.match_finder)
+        self.data.finishing = true;
+        self.set_flushing();
     }
 
     pub(crate) fn fill_window(&mut self, input: &[u8]) -> usize {
-        self.data.fill_window(input, &mut self.match_finder)
+        #[cfg(all(feature = "std", feature = "encoder"))]
+        if let MatchFinders::CrewBt4(finder) = &mut self.match_finder {
+            finder.pause();
+        }
+        let (len, moved) = self.data.fill_window(input);
+        let has_new_limit = self.data.raise_limit();
+        self.resume(moved, has_new_limit);
+        self.data.process_pending_bytes(&mut self.match_finder);
+        len
     }
 
     pub(crate) fn set_flushing(&mut self) {
-        self.data.set_flushing(&mut self.match_finder)
+        self.data.read_limit = self.data.write_pos - 1;
+        #[cfg(all(feature = "std", feature = "encoder"))]
+        if let MatchFinders::CrewBt4(finder) = &mut self.match_finder {
+            finder.pause();
+        }
+        self.resume(0, true);
+        self.data.process_pending_bytes(&mut self.match_finder);
+    }
+
+    /// Lets the match finder work in the window, whose first byte is `moved` bytes further on
+    /// than before. Only with a new limit all that the window has is up to be searched.
+    fn resume(&mut self, moved: usize, has_new_limit: bool) {
+        #[cfg(all(feature = "std", feature = "encoder"))]
+        if let MatchFinders::CrewBt4(finder) = &mut self.match_finder {
+            let searchable = self.data.write_pos - self.data.nice_len as i32 + 1;
+            let searchable = if has_new_limit { searchable } else { 0 };
+            finder.resume(&self.data.buf, moved, searchable.max(0) as usize);
+        }
+        #[cfg(not(all(feature = "std", feature = "encoder")))]
+        let _ = (moved, has_new_limit);
     }
 
     pub(crate) fn verify_matches(&self) -> bool {
@@ -277,12 +389,14 @@ impl LzEncoderData {
         debug_assert_eq!(self.write_pos, 0);
         let copy_size = preset_dict.len().min(dict_size as usize);
         let offset = preset_dict.len() - copy_size;
-        self.buf[0..copy_size].copy_from_slice(&preset_dict[offset..(offset + copy_size)]);
+        self.buf.get_mut()[0..copy_size]
+            .copy_from_slice(&preset_dict[offset..(offset + copy_size)]);
         self.write_pos += copy_size as i32;
         match_finder.skip(self, copy_size);
     }
 
-    fn move_window(&mut self) {
+    /// Returns how far the window has moved.
+    fn move_window(&mut self) -> usize {
         let move_offset =
             (self.read_pos + 1 - self.keep_size_before as i32) & MOVE_BLOCK_ALIGN_MASK;
         let move_size = self.write_pos - move_offset;
@@ -293,17 +407,22 @@ impl LzEncoderData {
         let move_size = move_size as usize;
         let offset = move_offset as usize;
 
-        self.buf.copy_within(offset..offset + move_size, 0);
+        self.buf
+            .get_mut()
+            .copy_within(offset..offset + move_size, 0);
 
         self.read_pos -= move_offset;
         self.read_limit -= move_offset;
         self.write_pos -= move_offset;
+        offset
     }
 
-    fn fill_window(&mut self, input: &[u8], match_finder: &mut dyn MatchFind) -> usize {
+    /// Returns how many bytes of the input fit, and how far the window has moved.
+    fn fill_window(&mut self, input: &[u8]) -> (usize, usize) {
         debug_assert!(!self.finishing);
+        let mut moved = 0;
         if self.read_pos >= (self.buf_size as i32 - self.keep_size_after as i32) {
-            self.move_window();
+            moved = self.move_window();
         }
         let len = if input.len() as i32 > self.buf_size as i32 - self.write_pos {
             (self.buf_size as i32 - self.write_pos) as usize
@@ -312,13 +431,21 @@ impl LzEncoderData {
         };
         let d_start = self.write_pos as usize;
         let d_end = d_start + len;
-        self.buf[d_start..d_end].copy_from_slice(&input[..len]);
+        self.buf.get_mut()[d_start..d_end].copy_from_slice(&input[..len]);
         self.write_pos += len as i32;
-        if self.write_pos >= self.keep_size_after as i32 {
-            self.read_limit = self.write_pos - self.keep_size_after as i32;
+        (len, moved)
+    }
+
+    /// Lets the encoder go on as far as the window has enough bytes behind, if that is worth
+    /// it. Returns whether it is.
+    fn raise_limit(&mut self) -> bool {
+        let limit = self.write_pos - self.keep_size_after as i32;
+        let is_full = self.write_pos == self.buf_size as i32;
+        if limit < 0 || (limit - self.read_limit < self.run && !is_full) {
+            return false;
         }
-        self.process_pending_bytes(match_finder);
-        len
+        self.read_limit = limit;
+        true
     }
 
     fn process_pending_bytes(&mut self, match_finder: &mut dyn MatchFind) {
@@ -329,17 +456,6 @@ impl LzEncoderData {
             match_finder.skip(self, old_pending as _);
             debug_assert!(self.pending_size <= old_pending);
         }
-    }
-
-    fn set_flushing(&mut self, match_finder: &mut dyn MatchFind) {
-        self.read_limit = self.write_pos - 1;
-        self.process_pending_bytes(match_finder);
-    }
-
-    fn set_finishing(&mut self, match_finder: &mut dyn MatchFind) {
-        self.read_limit = self.write_pos - 1;
-        self.finishing = true;
-        self.process_pending_bytes(match_finder);
     }
 
     pub fn has_enough_data(&self, already_read_len: i32) -> bool {

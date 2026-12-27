@@ -276,13 +276,7 @@ impl MatchFind for Bt4 {
             self.prefetch_match(&encoder.buf, encoder.read_pos, len, children[0]);
             self.prefetch_match(&encoder.buf, encoder.read_pos, len, children[1]);
 
-            len = extend_match(
-                encoder.buf.as_slice(),
-                encoder.read_pos,
-                len,
-                delta,
-                match_len_limit,
-            );
+            len = extend_match(&encoder.buf, encoder.read_pos, len, delta, match_len_limit);
 
             if len > len_best {
                 len_best = len;

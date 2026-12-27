@@ -1,13 +1,15 @@
 use alloc::{vec, vec::Vec};
 
-use crate::{BIT_MODEL_TOTAL, BIT_MODEL_TOTAL_BITS, MOVE_BITS, SHIFT_BITS, TOP_MASK, Write};
+use crate::{
+    BIT_MODEL_TOTAL, BIT_MODEL_TOTAL_BITS, MOVE_BITS, SHIFT_BITS, TOP_MASK, Write, error_other,
+};
 
 const MOVE_REDUCING_BITS: usize = 4;
 const BIT_PRICE_SHIFT_BITS: usize = 4;
 
 /// Pre-calculated price table for which 7zip has a function. We could use const to also calculate
 /// it at compile time without much benefit.
-static PRICES: &[u8; 128] = &[
+static PRICES: [u8; 128] = [
     0x80, 0x67, 0x5B, 0x54, 0x4E, 0x49, 0x45, 0x42, 0x3F, 0x3D, 0x3A, 0x38, 0x36, 0x34, 0x33, 0x31,
     0x30, 0x2E, 0x2D, 0x2C, 0x2B, 0x2A, 0x29, 0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x22, 0x21,
     0x20, 0x1F, 0x1F, 0x1E, 0x1D, 0x1D, 0x1C, 0x1C, 0x1B, 0x1A, 0x1A, 0x19, 0x19, 0x18, 0x18, 0x17,
@@ -108,15 +110,18 @@ impl<W: Write> RangeEncoder<W> {
         bit: u32,
     ) -> crate::Result<()> {
         let prob = &mut probs[index];
-        let bound = (self.range >> BIT_MODEL_TOTAL_BITS) * (*prob as u32);
-        if bit == 0 {
-            self.range = bound;
-            *prob += ((BIT_MODEL_TOTAL.wrapping_sub(*prob as u32)) >> MOVE_BITS) as u16;
+        let value = *prob as u32;
+        let bound = (self.range >> BIT_MODEL_TOTAL_BITS) * value;
+        // Without a branch on the bit, which cannot be predicted well. The probability moves
+        // towards one of its ends, and the shift rounds down.
+        let (low, range, end) = if bit == 0 {
+            (0, bound, BIT_MODEL_TOTAL as i32)
         } else {
-            self.low += bound as u64;
-            self.range = self.range.wrapping_sub(bound);
-            *prob -= (*prob) >> (MOVE_BITS as u16);
-        }
+            (bound, self.range.wrapping_sub(bound), (1 << MOVE_BITS) - 1)
+        };
+        self.low += low as u64;
+        self.range = range;
+        *prob = (value as i32 + ((end - value as i32) >> MOVE_BITS)) as u16;
         if self.range & TOP_MASK == 0 {
             self.range <<= SHIFT_BITS;
             self.shift_low()?;
@@ -187,7 +192,8 @@ impl RangeEncoder<()> {
     pub(crate) fn get_bit_price(prob: u32, bit: i32) -> u32 {
         debug_assert!(bit == 0 || bit == 1);
         let i = (prob ^ ((-bit) as u32 & (BIT_MODEL_TOTAL - 1))) >> MOVE_REDUCING_BITS;
-        PRICES[i as usize] as u32
+        debug_assert!(i < 128);
+        PRICES[i as usize % PRICES.len()] as u32
     }
 
     pub(crate) fn get_bit_tree_price(probs: &mut [u16], symbol: u32) -> u32 {
@@ -309,6 +315,17 @@ impl Write for RangeEncoderBuffer {
         self.buf[self.pos..(self.pos + size)].copy_from_slice(&buf[..size]);
         self.pos += size;
         Ok(size)
+    }
+
+    #[inline(always)]
+    fn write_all(&mut self, buf: &[u8]) -> crate::Result<()> {
+        let end = self.pos + buf.len();
+        match self.buf.get_mut(self.pos..end) {
+            Some(target) => target.copy_from_slice(buf),
+            None => return Err(error_other("the buffer of the range encoder is full")),
+        }
+        self.pos = end;
+        Ok(())
     }
 
     fn flush(&mut self) -> crate::Result<()> {

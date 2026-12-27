@@ -23,7 +23,27 @@ fn memory_estimate_reports_full_custom_context_usage() {
     options.lc = 8;
     options.lp = 4;
 
-    assert_eq!(options.get_memory_usage(), 195_493);
+    // With `std` the BT4 match finder works on a block of positions at a time, of 992 KiB.
+    let block_kib = if cfg!(feature = "std") { 992 } else { 0 };
+    assert_eq!(options.get_memory_usage(), 195_493 + block_kib);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn memory_estimate_accounts_for_the_blocks_of_more_threads() {
+    let mut options = LzmaOptions::with_preset(5);
+    let one_thread = options.get_memory_usage();
+    options.threads = 2;
+    let two_threads = options.get_memory_usage();
+    assert_eq!(two_threads, one_thread + 8 * 992);
+    options.threads = 16;
+    assert_eq!(options.get_memory_usage(), two_threads);
+
+    // The other match finder works alone.
+    let mut options = LzmaOptions::with_preset(1);
+    let one_thread = options.get_memory_usage();
+    options.threads = 2;
+    assert_eq!(options.get_memory_usage(), one_thread);
 }
 
 #[test]

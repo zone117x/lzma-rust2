@@ -7,7 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `LzmaOptions::threads` lets one LZMA, LZMA2, lzip or xz stream use more than one thread. The others search for
+  matches ahead of the encoder with the BT4 match finder. They are only started for input worth it, and the output does
+  not depend on their number. The default is one thread.
+
 ### Changed
+
+- The threads of `Lzma2WriterMt`, `XzWriterMt` and `LzipWriterMt` that have no chunk, block or member of their own help
+  the others in the same way, so that input of one chunk is compressed on several threads as well.
+- With `std` the BT4 match finder searches a block of positions at a time and works on several of them in turn, which
+  hides most of the time spent waiting for memory. Each encoder needs about one MiB more for it, or nine with more than
+  one thread, and `LzmaOptions::get_memory_usage` counts them. The output is the same.
+- The normal encoder mode is faster: its arrays of prices have fixed sizes, the range coder has no branch on the bit it
+  encodes, and the loops of the optimal parser are free of most bounds checks. The output is the same.
 
 - The CRC-32 of lzip and xz and the CRC-64 of xz are computed eight bytes at a time, and on aarch64 the `optimization`
   feature uses the processor's CRC-32 instructions where they are present. They went byte by byte before.

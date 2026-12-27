@@ -6,7 +6,7 @@ use super::{
     lz::MfType,
     range_enc::{RangeEncoder, RangeEncoderBuffer},
 };
-use crate::{AutoFinish, AutoFinisher, ByteWriter, Write};
+use crate::{AutoFinish, AutoFinisher, ByteWriter, Write, lz::Crew};
 
 /// Encoder settings when compressing with LZMA and LZMA2.
 #[derive(Debug, Clone)]
@@ -29,6 +29,11 @@ pub struct LzmaOptions {
     pub depth_limit: i32,
     /// Preset dictionary data.
     pub preset_dict: Option<Vec<u8>>,
+    /// The number of threads one stream may use, the calling one included (default 1). Others
+    /// search for matches ahead of the encoder, with [`MfType::Bt4`]. The output does not depend
+    /// on it. Writers for several threads go by their own number of workers, and `no_std` builds
+    /// have one thread.
+    pub threads: u32,
 }
 
 impl Default for LzmaOptions {
@@ -93,6 +98,7 @@ impl LzmaOptions {
             mf,
             depth_limit,
             preset_dict: None,
+            threads: 1,
         }
     }
 
@@ -109,6 +115,7 @@ impl LzmaOptions {
             mf: Default::default(),
             depth_limit: Default::default(),
             preset_dict: Default::default(),
+            threads: 1,
         };
         opt.set_preset(preset);
         opt
@@ -145,6 +152,13 @@ impl LzmaOptions {
     pub fn get_memory_usage(&self) -> u32 {
         let dict_size = self.dict_size;
         let extra_size_before = get_extra_size_before(dict_size);
+        #[cfg(feature = "std")]
+        let search = match self.mf {
+            MfType::Bt4 => Crew::get_mem_usage(self.threads),
+            MfType::Hc4 => 0,
+        };
+        #[cfg(not(feature = "std"))]
+        let search = 0;
         LzmaEncoder::get_mem_usage(
             self.mode,
             self.lc,
@@ -153,7 +167,7 @@ impl LzmaOptions {
             extra_size_before,
             self.mf,
         )
-        .saturating_add(70)
+        .saturating_add(70 + search)
     }
 
     /// Returns the LZMA properties byte for these options.
@@ -211,25 +225,22 @@ pub struct Lzma2Writer<W: Write> {
     uncompressed_size: u64,
     force_independent_chunk: bool,
     options: Lzma2Options,
+    crew: Option<Crew>,
 }
 
 impl<W: Write> Lzma2Writer<W> {
     /// Creates a new LZMA2 writer that will write compressed data to the given writer.
     pub fn new(inner: W, options: Lzma2Options) -> Self {
+        Self::with_crew(inner, options, None)
+    }
+
+    /// A writer for a unit of a writer for several threads, whose crew searches the matches.
+    pub(crate) fn with_crew(inner: W, options: Lzma2Options, crew: Option<Crew>) -> Self {
         let lzma_options = &options.lzma_options;
         let dict_size = lzma_options.dict_size;
 
         let rc = RangeEncoder::new_buffer(COMPRESSED_SIZE_MAX as usize);
-        let (mut lzma, mode) = LzmaEncoder::new(
-            lzma_options.mode,
-            lzma_options.lc,
-            lzma_options.lp,
-            lzma_options.pb,
-            lzma_options.mf,
-            lzma_options.depth_limit,
-            lzma_options.dict_size,
-            lzma_options.nice_len as usize,
-        );
+        let (mut lzma, mode) = LzmaEncoder::new(lzma_options, crew.as_ref());
 
         let mut dict_reset_needed = true;
         if let Some(preset_dict) = &lzma_options.preset_dict {
@@ -253,6 +264,7 @@ impl<W: Write> Lzma2Writer<W> {
             uncompressed_size: 0,
             force_independent_chunk: false,
             options,
+            crew,
         }
     }
 
@@ -280,16 +292,7 @@ impl<W: Write> Lzma2Writer<W> {
 
         let lzma_options = &self.options.lzma_options;
 
-        let (new_lzma, new_mode) = LzmaEncoder::new(
-            lzma_options.mode,
-            lzma_options.lc,
-            lzma_options.lp,
-            lzma_options.pb,
-            lzma_options.mf,
-            lzma_options.depth_limit,
-            lzma_options.dict_size,
-            lzma_options.nice_len as usize,
-        );
+        let (new_lzma, new_mode) = LzmaEncoder::new(lzma_options, self.crew.as_ref());
 
         self.lzma = new_lzma;
         self.mode = new_mode;

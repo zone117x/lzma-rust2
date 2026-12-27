@@ -11,7 +11,9 @@ use std::{
 
 use super::{LzipOptions, LzipWriter};
 use crate::{
-    AutoFinish, AutoFinisher, error_invalid_input, set_error, should_continue,
+    AutoFinish, AutoFinisher, error_invalid_input,
+    lz::{Crew, CrewOwner},
+    set_error, should_continue,
     work_pool::{WorkPool, WorkPoolConfig},
     work_queue::WorkerHandle,
 };
@@ -21,6 +23,7 @@ use crate::{
 struct WorkUnit {
     data: Vec<u8>,
     options: LzipOptions,
+    crew: Crew,
     cancellation: Option<Arc<AtomicBool>>,
     #[cfg(target_has_atomic = "64")]
     progress: Option<Arc<AtomicU64>>,
@@ -33,6 +36,8 @@ pub struct LzipWriterMt<W: Write> {
     current_work_unit: Vec<u8>,
     member_size: usize,
     work_pool: WorkPool<WorkUnit, Vec<u8>>,
+    /// Workers without a unit of their own help the others through it.
+    crew: CrewOwner,
     current_chunk: Cursor<Vec<u8>>,
     pending_write_data: Vec<u8>,
     cancellation: Option<Arc<AtomicBool>>,
@@ -46,7 +51,8 @@ impl<W: Write> LzipWriterMt<W> {
     /// - `inner`: The writer to write compressed data to.
     /// - `options`: The LZIP options used for compressing. Member size must be set when using the
     ///   multi-threaded encoder. If you need just one member, then use the single-threaded encoder.
-    /// - `num_workers`: The maximum number of worker threads for compression.
+    /// - `num_workers`: The maximum number of threads that compress at the same time. Those
+    ///   without a member of their own help the others with [`MfType::Bt4`](crate::MfType::Bt4).
     ///   Currently capped at 256 threads.
     pub fn new(inner: W, options: LzipOptions, num_workers: u32) -> io::Result<Self> {
         let member_size = match options.member_size {
@@ -69,6 +75,7 @@ impl<W: Write> LzipWriterMt<W> {
                 WorkPoolConfig::new(num_workers, num_work),
                 worker_thread_logic,
             ),
+            crew: CrewOwner::new(num_workers),
             current_chunk: Cursor::new(Vec::new()),
             pending_write_data: Vec::new(),
             cancellation: None,
@@ -140,6 +147,7 @@ impl<W: Write> LzipWriterMt<W> {
             Ok(WorkUnit {
                 data,
                 options: single_member_options.clone(),
+                crew: self.crew.crew().clone(),
                 cancellation: self.cancellation.clone(),
                 #[cfg(target_has_atomic = "64")]
                 progress: self.progress.clone(),
@@ -295,6 +303,7 @@ fn encode_work_unit<W: Write>(
     let WorkUnit {
         data,
         options,
+        crew,
         cancellation,
         #[cfg(target_has_atomic = "64")]
         progress,
@@ -303,7 +312,7 @@ fn encode_work_unit<W: Write>(
     if !should_continue(shutdown_flag, &cancellation)? {
         return Ok(None);
     }
-    let mut writer = LzipWriter::new(inner, options);
+    let mut writer = LzipWriter::with_crew(inner, options, Some(crew));
     // Feed the encoder 64 KiB at a time, so that progress rises and a stop is noticed while the
     // work unit is encoded. The compressed output is the same as a single write.
     for chunk in data.chunks(64 * 1024) {
@@ -410,6 +419,7 @@ mod tests {
         WorkUnit {
             data,
             options: LzipOptions::with_preset(1),
+            crew: CrewOwner::new(1).crew().clone(),
             cancellation,
             #[cfg(target_has_atomic = "64")]
             progress: None,

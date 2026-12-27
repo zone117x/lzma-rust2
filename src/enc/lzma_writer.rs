@@ -3,6 +3,8 @@ use super::{
     encoder::{LzmaEncoder, LzmaEncoderModes},
     range_enc::RangeEncoder,
 };
+#[cfg(feature = "lzip")]
+use crate::lz::Crew;
 use crate::{AutoFinish, AutoFinisher, Write, error_invalid_input, error_unsupported};
 
 /// A single-threaded LZMA compressor.
@@ -19,22 +21,43 @@ pub struct LzmaWriter<W: Write> {
 impl<W: Write> LzmaWriter<W> {
     /// Creates a new LZMA writer with full control over formatting options.
     pub fn new(
-        mut out: W,
+        out: W,
         options: &LzmaOptions,
         use_header: bool,
         use_end_marker: bool,
         expected_uncompressed_size: Option<u64>,
     ) -> crate::Result<LzmaWriter<W>> {
-        let (mut lzma, mode) = LzmaEncoder::new(
-            options.mode,
-            options.lc,
-            options.lp,
-            options.pb,
-            options.mf,
-            options.depth_limit,
-            options.dict_size,
-            options.nice_len as usize,
-        );
+        let encoder = LzmaEncoder::new(options, None);
+        Self::with_encoder(
+            out,
+            options,
+            encoder,
+            use_header,
+            use_end_marker,
+            expected_uncompressed_size,
+        )
+    }
+
+    /// A writer without a header but with an end marker for a unit of a writer for several
+    /// threads, whose crew searches the matches.
+    #[cfg(feature = "lzip")]
+    pub(crate) fn with_crew(
+        out: W,
+        options: &LzmaOptions,
+        crew: Option<&Crew>,
+    ) -> crate::Result<Self> {
+        let encoder = LzmaEncoder::new(options, crew);
+        Self::with_encoder(out, options, encoder, false, true, None)
+    }
+
+    fn with_encoder(
+        mut out: W,
+        options: &LzmaOptions,
+        (mut lzma, mode): (LzmaEncoder, LzmaEncoderModes),
+        use_header: bool,
+        use_end_marker: bool,
+        expected_uncompressed_size: Option<u64>,
+    ) -> crate::Result<LzmaWriter<W>> {
         if let Some(preset_dict) = &options.preset_dict {
             if use_header {
                 return Err(error_unsupported(

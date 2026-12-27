@@ -117,7 +117,7 @@ impl MatchFind for Hc4 {
 
         if matches.count > 0 {
             len_best = extend_match(
-                encoder.buf.as_slice(),
+                &encoder.buf,
                 encoder.read_pos,
                 len_best,
                 delta2,
@@ -162,13 +162,7 @@ impl MatchFind for Hc4 {
                 && encoder.get_byte(0, delta) == encoder.get_current_byte()
             {
                 // Calculate the length of the match.
-                let len = extend_match(
-                    encoder.buf.as_slice(),
-                    encoder.read_pos,
-                    1,
-                    delta,
-                    match_len_limit,
-                );
+                let len = extend_match(&encoder.buf, encoder.read_pos, 1, delta, match_len_limit);
 
                 // Use the match if and only if it is better than the longest
                 // match found so far.

@@ -18,6 +18,7 @@ use crate::{
     enc::LzmaOptions,
     error_invalid_input,
     filter::{FilterConfig, FilterType},
+    lz::{Crew, CrewOwner},
     set_error, should_continue,
     work_pool::{WorkPool, WorkPoolConfig},
     work_queue::WorkerHandle,
@@ -28,6 +29,7 @@ use crate::{
 struct WorkUnit {
     uncompressed_data: Vec<u8>,
     lzma_options: LzmaOptions,
+    crew: Crew,
     /// The pre-filters before LZMA2, which each block applies from its own start.
     filters: Vec<FilterConfig>,
     check_type: CheckType,
@@ -51,6 +53,8 @@ pub struct XzWriterMt<W: Write> {
     current_work_unit: Vec<u8>,
     block_size: usize,
     work_pool: WorkPool<WorkUnit, ResultUnit>,
+    /// Workers without a unit of their own help the others through it.
+    crew: CrewOwner,
     index_records: Vec<IndexRecord>,
     checksum_calculator: ChecksumCalculator,
     header_written: bool,
@@ -66,7 +70,8 @@ impl<W: Write> XzWriterMt<W> {
     /// - `inner`: The writer to write compressed data to.
     /// - `options`: The XZ options used for compressing. Block size must be set when using the
     ///   multi-threaded encoder. If you need just one block, then use the single-threaded encoder.
-    /// - `num_workers`: The maximum number of worker threads for compression.
+    /// - `num_workers`: The maximum number of threads that compress at the same time. Those
+    ///   without a block of their own help the others with [`MfType::Bt4`](crate::MfType::Bt4).
     ///   Currently capped at 256 threads.
     pub fn new(inner: W, options: XzOptions, num_workers: u32) -> Result<Self> {
         if options.filters.len() > 3 {
@@ -97,6 +102,7 @@ impl<W: Write> XzWriterMt<W> {
                 WorkPoolConfig::new(num_workers, num_work),
                 worker_thread_logic,
             ),
+            crew: CrewOwner::new(num_workers),
             index_records: Vec::new(),
             checksum_calculator,
             header_written: false,
@@ -200,6 +206,7 @@ impl<W: Write> XzWriterMt<W> {
             Ok(WorkUnit {
                 uncompressed_data: data,
                 lzma_options: self.options.lzma_options.clone(),
+                crew: self.crew.crew().clone(),
                 filters: self.options.filters.clone(),
                 check_type: self.options.check_type,
                 cancellation: self.cancellation.clone(),
@@ -417,6 +424,7 @@ fn encode_work_unit<W: Write>(
     let WorkUnit {
         uncompressed_data,
         lzma_options,
+        crew,
         mut filters,
         check_type,
         cancellation,
@@ -433,8 +441,12 @@ fn encode_work_unit<W: Write>(
         property: 0,
     });
     let mut checksum_calculator = ChecksumCalculator::new(check_type);
-    let mut writer =
-        FilterWriter::create_filter_chain(CountingWriter::new(inner), &filters, &lzma_options)?;
+    let mut writer = FilterWriter::create_filter_chain(
+        CountingWriter::new(inner),
+        &filters,
+        &lzma_options,
+        Some(&crew),
+    )?;
     // Feed the encoder 64 KiB at a time, so that progress rises and a stop is noticed while the
     // work unit is encoded. The compressed output is the same as a single write.
     for chunk in uncompressed_data.chunks(64 * 1024) {
@@ -543,6 +555,7 @@ mod tests {
         WorkUnit {
             uncompressed_data: data,
             lzma_options: LzmaOptions::with_preset(1),
+            crew: CrewOwner::new(1).crew().clone(),
             filters: Vec::new(),
             check_type: CheckType::Crc64,
             cancellation,

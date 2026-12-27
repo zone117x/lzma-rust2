@@ -1,15 +1,17 @@
 use alloc::{vec, vec::Vec};
 
 use super::{
+    LzmaOptions,
     encoder_fast::FastEncoderMode,
     encoder_normal::NormalEncoderMode,
-    lz::{LzEncoder, MfType},
+    lz::{Crew, LzEncoder, MfType},
     range_enc::{RangeEncoder, RangeEncoderBuffer},
 };
 use crate::{
-    ALIGN_BITS, ALIGN_MASK, ALIGN_SIZE, DIST_MODEL_END, DIST_MODEL_START, DIST_STATES,
-    FULL_DISTANCES, LOW_SYMBOLS, LengthCoder, LiteralCoder, LiteralSubCoder, LzmaCoder,
-    MATCH_LEN_MAX, MATCH_LEN_MIN, MID_SYMBOLS, REPS, Write, get_dist_state, state::State,
+    ALIGN_BITS, ALIGN_MASK, ALIGN_SIZE, DIST_MODEL_END, DIST_MODEL_START, DIST_SLOTS, DIST_STATES,
+    FULL_DISTANCES, HIGH_SYMBOLS, LOW_SYMBOLS, LengthCoder, LiteralCoder, LiteralSubCoder,
+    LzmaCoder, MATCH_LEN_MAX, MATCH_LEN_MIN, MID_SYMBOLS, REPS, Write, get_dist_state,
+    state::State,
 };
 
 const LZMA2_UNCOMPRESSED_LIMIT: u32 = (2 << 20) - MATCH_LEN_MAX as u32;
@@ -18,6 +20,9 @@ const LZMA2_COMPRESSED_LIMIT: u32 = (64 << 10) - 26;
 const DIST_PRICE_UPDATE_INTERVAL: u32 = FULL_DISTANCES as u32;
 const ALIGN_PRICE_UPDATE_INTERVAL: u32 = ALIGN_SIZE as u32;
 const PRICE_UPDATE_INTERVAL: usize = 32;
+
+/// The symbols that code the length of a match.
+const LEN_SYMBOLS: usize = LOW_SYMBOLS + MID_SYMBOLS + HIGH_SYMBOLS;
 
 /// The mode to use when encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +73,7 @@ pub(crate) struct LzmaEncData {
     dist_price_count: i32,
     align_price_count: i32,
     dist_slot_prices_size: u32,
-    dist_slot_prices: Vec<Vec<u32>>,
+    dist_slot_prices: [[u32; DIST_SLOTS]; DIST_STATES],
     full_dist_prices: [[u32; FULL_DISTANCES]; DIST_STATES],
     align_prices: [u32; ALIGN_SIZE],
     pub(crate) back: i32,
@@ -81,32 +86,7 @@ impl LzmaEncoder {
         if dist <= DIST_MODEL_START as u32 {
             return dist;
         }
-        let mut n = dist;
-        let mut i = 31;
-
-        if (n & 0xFFFF0000) == 0 {
-            n <<= 16;
-            i = 15;
-        }
-
-        if (n & 0xFF000000) == 0 {
-            n <<= 8;
-            i -= 8;
-        }
-
-        if (n & 0xF0000000) == 0 {
-            n <<= 4;
-            i -= 4;
-        }
-
-        if (n & 0xC0000000) == 0 {
-            n <<= 2;
-            i -= 2;
-        }
-
-        if (n & 0x80000000) == 0 {
-            i -= 1;
-        }
+        let i = 31 - dist.leading_zeros();
 
         (i << 1) + ((dist >> (i - 1)) & 1)
     }
@@ -133,57 +113,79 @@ impl LzmaEncoder {
 }
 
 impl LzmaEncoder {
-    #[allow(clippy::too_many_arguments)]
+    /// An encoder for one stream, or for a unit of one with the threads of `crew`.
     pub(crate) fn new(
-        mode: EncodeMode,
-        lc: u32,
-        lp: u32,
-        pb: u32,
-        mf: MfType,
-        depth_limit: i32,
-        dict_size: u32,
-        nice_len: usize,
+        options: &LzmaOptions,
+        #[cfg_attr(not(feature = "std"), allow(unused_variables))] crew: Option<&Crew>,
     ) -> (Self, LzmaEncoderModes) {
-        let fast_mode = mode == EncodeMode::Fast;
-        let mut mode: LzmaEncoderModes = if fast_mode {
-            LzmaEncoderModes::Fast(FastEncoderMode::default())
-        } else {
-            LzmaEncoderModes::Normal(NormalEncoderMode::new())
+        let (before, after) = Self::extra_sizes(options.mode);
+        let nice_len = options.nice_len;
+        let depth_limit = options.depth_limit;
+        let len_max = MATCH_LEN_MAX as u32;
+        let dict_size = options.dict_size;
+        let lz = match options.mf {
+            MfType::Hc4 => {
+                LzEncoder::new_hc4(dict_size, before, after, nice_len, len_max, depth_limit)
+            }
+            #[cfg(feature = "std")]
+            MfType::Bt4 => LzEncoder::new_crew_bt4(
+                dict_size,
+                before,
+                after,
+                nice_len,
+                len_max,
+                depth_limit,
+                options.threads,
+                crew,
+            ),
+            #[cfg(not(feature = "std"))]
+            MfType::Bt4 => {
+                LzEncoder::new_bt4(dict_size, before, after, nice_len, len_max, depth_limit)
+            }
         };
-        let (extra_size_before, extra_size_after) = if fast_mode {
-            (
+        Self::with_lz(options, lz)
+    }
+
+    /// An encoder that can be used for one stream after another with `reset_stream`.
+    pub(crate) fn new_reusable(options: &LzmaOptions) -> (Self, LzmaEncoderModes) {
+        let (before, after) = Self::extra_sizes(options.mode);
+        let nice_len = options.nice_len;
+        let depth_limit = options.depth_limit;
+        let len_max = MATCH_LEN_MAX as u32;
+        let dict_size = options.dict_size;
+        let new = match options.mf {
+            MfType::Hc4 => LzEncoder::new_hc4,
+            MfType::Bt4 => LzEncoder::new_bt4,
+        };
+        let lz = new(dict_size, before, after, nice_len, len_max, depth_limit);
+        Self::with_lz(options, lz)
+    }
+
+    fn extra_sizes(mode: EncodeMode) -> (u32, u32) {
+        match mode {
+            EncodeMode::Fast => (
                 FastEncoderMode::EXTRA_SIZE_BEFORE,
                 FastEncoderMode::EXTRA_SIZE_AFTER,
-            )
-        } else {
-            (
+            ),
+            EncodeMode::Normal => (
                 NormalEncoderMode::EXTRA_SIZE_BEFORE,
                 NormalEncoderMode::EXTRA_SIZE_AFTER,
-            )
-        };
-        let lz = match mf {
-            MfType::Hc4 => LzEncoder::new_hc4(
-                dict_size,
-                extra_size_before,
-                extra_size_after,
-                nice_len as _,
-                MATCH_LEN_MAX as _,
-                depth_limit,
             ),
-            MfType::Bt4 => LzEncoder::new_bt4(
-                dict_size,
-                extra_size_before,
-                extra_size_after,
-                nice_len as _,
-                MATCH_LEN_MAX as _,
-                depth_limit,
-            ),
+        }
+    }
+
+    fn with_lz(options: &LzmaOptions, lz: LzEncoder) -> (Self, LzmaEncoderModes) {
+        let (lc, lp, pb) = (options.lc, options.lp, options.pb);
+        let nice_len = options.nice_len as usize;
+        let mut mode = match options.mode {
+            EncodeMode::Fast => LzmaEncoderModes::Fast(FastEncoderMode::default()),
+            EncodeMode::Normal => LzmaEncoderModes::Normal(NormalEncoderMode::new()),
         };
 
         let literal_encoder = LiteralEncoder::new(lc, lp);
         let match_len_encoder = LengthEncoder::new(pb, nice_len);
         let rep_len_encoder = LengthEncoder::new(pb, nice_len);
-        let dist_slot_price_size = LzmaEncoder::get_dist_slot(dict_size - 1) + 1;
+        let dist_slot_price_size = LzmaEncoder::get_dist_slot(options.dict_size - 1) + 1;
         let mut e = Self {
             coder: LzmaCoder::new(pb as usize),
             lz,
@@ -195,7 +197,7 @@ impl LzmaEncoder {
                 dist_price_count: 0,
                 align_price_count: 0,
                 dist_slot_prices_size: dist_slot_price_size,
-                dist_slot_prices: vec![vec![0; dist_slot_price_size as usize]; DIST_STATES],
+                dist_slot_prices: [[0; DIST_SLOTS]; DIST_STATES],
                 full_dist_prices: [[0; FULL_DISTANCES]; DIST_STATES],
                 align_prices: Default::default(),
                 back: 0,
@@ -514,6 +516,24 @@ impl LzmaEncoder {
         }
 
         price
+    }
+
+    /// The part of the price of a match that depends on its distance, for each distance state.
+    #[inline(always)]
+    pub(crate) fn get_dist_prices(&self, dist: u32) -> [u32; DIST_STATES] {
+        if dist < FULL_DISTANCES as u32 {
+            self.data
+                .full_dist_prices
+                .each_ref()
+                .map(|prices| prices[dist as usize])
+        } else {
+            let dist_slot = LzmaEncoder::get_dist_slot(dist);
+            let align_price = self.data.align_prices[(dist & ALIGN_MASK as u32) as usize];
+            self.data
+                .dist_slot_prices
+                .each_ref()
+                .map(|prices| prices[dist_slot as usize % DIST_SLOTS] + align_price)
+        }
     }
 
     pub(crate) fn update_dist_prices(&mut self) {
@@ -836,7 +856,10 @@ impl LiteralSubEncoder {
 pub(crate) struct LengthEncoder {
     coder: LengthCoder,
     counters: Vec<i32>,
-    prices: Vec<Vec<u32>>,
+    /// For each position state the price of each length. Only as many as there are symbols for
+    /// the nice length are kept up to date.
+    prices: Vec<[u32; LEN_SYMBOLS]>,
+    len_symbols: usize,
 }
 
 impl LengthEncoder {
@@ -844,11 +867,12 @@ impl LengthEncoder {
         let pos_states = 1usize << pb;
         let counters = vec![0; pos_states];
         let len_symbols = (nice_len - MATCH_LEN_MIN + 1).max(LOW_SYMBOLS + MID_SYMBOLS);
-        let prices = vec![vec![0; len_symbols]; pos_states];
+        let prices = vec![[0; LEN_SYMBOLS]; pos_states];
         Self {
             coder: LengthCoder::new(),
             counters,
             prices,
+            len_symbols,
         }
     }
 
@@ -880,6 +904,12 @@ impl LengthEncoder {
         }
         self.counters[pos_state as usize] = self.counters[pos_state as usize].wrapping_sub(1);
         Ok(())
+    }
+
+    /// The prices of the lengths from `MATCH_LEN_MIN` on.
+    #[inline(always)]
+    pub(crate) fn prices(&self, pos_state: usize) -> &[u32; LEN_SYMBOLS] {
+        &self.prices[pos_state]
     }
 
     pub(crate) fn get_price(&self, len: usize, pos_state: usize) -> u32 {
@@ -915,7 +945,7 @@ impl LengthEncoder {
         }
         start = LOW_SYMBOLS + MID_SYMBOLS;
         choice1_price = RangeEncoder::get_bit_price(self.coder.choice[1] as _, 1);
-        for i in start..self.prices[pos_state].len() {
+        for i in start..self.len_symbols {
             self.prices[pos_state][i] = choice0_price
                 + choice1_price
                 + RangeEncoder::get_bit_tree_price(&mut self.coder.high, (i - start) as u32)

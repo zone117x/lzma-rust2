@@ -64,16 +64,7 @@ impl MicroLzmaEncoder {
         {
             return Err(error_invalid_input("preset dictionary is not supported"));
         }
-        let (lzma, mode) = LzmaEncoder::new(
-            options.mode,
-            options.lc,
-            options.lp,
-            options.pb,
-            options.mf,
-            options.depth_limit,
-            options.dict_size,
-            options.nice_len as usize,
-        );
+        let (lzma, mode) = LzmaEncoder::new_reusable(options);
         Ok(Self {
             lzma,
             mode,

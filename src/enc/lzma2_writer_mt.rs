@@ -11,7 +11,9 @@ use std::{
 
 use super::Lzma2Writer;
 use crate::{
-    AutoFinish, AutoFinisher, ByteWriter, Lzma2Options, error_invalid_input, set_error,
+    AutoFinish, AutoFinisher, ByteWriter, Lzma2Options, error_invalid_input,
+    lz::{Crew, CrewOwner},
+    set_error,
     work_pool::{WorkPool, WorkPoolConfig},
     work_queue::WorkerHandle,
 };
@@ -21,6 +23,7 @@ use crate::{
 struct WorkUnit {
     data: Vec<u8>,
     options: Lzma2Options,
+    crew: Crew,
     cancellation: Option<Arc<AtomicBool>>,
     #[cfg(target_has_atomic = "64")]
     progress: Option<Arc<AtomicU64>>,
@@ -33,6 +36,8 @@ pub struct Lzma2WriterMt<W: Write> {
     chunk_size: usize,
     current_work_unit: Vec<u8>,
     work_pool: WorkPool<WorkUnit, Vec<u8>>,
+    /// Workers without a unit of their own help the others through it.
+    crew: CrewOwner,
     cancellation: Option<Arc<AtomicBool>>,
     #[cfg(target_has_atomic = "64")]
     progress: Option<Arc<AtomicU64>>,
@@ -44,7 +49,8 @@ impl<W: Write> Lzma2WriterMt<W> {
     /// - `inner`: The writer to write compressed data to.
     /// - `options`: The LZMA2 options used for compressing. Chunk size must be set when using the
     ///   multi-threaded encoder. If you need just one chunk, then use the single-threaded encoder.
-    /// - `num_workers`: The maximum number of worker threads for compression.
+    /// - `num_workers`: The maximum number of threads that compress at the same time. Those
+    ///   without a chunk of their own help the others with [`MfType::Bt4`](crate::MfType::Bt4).
     ///   Currently capped at 256 Threads.
     pub fn new(inner: W, options: Lzma2Options, num_workers: u32) -> crate::Result<Self> {
         let chunk_size = match options.chunk_size {
@@ -67,6 +73,7 @@ impl<W: Write> Lzma2WriterMt<W> {
                 WorkPoolConfig::new(num_workers, num_work),
                 worker_thread_logic,
             ),
+            crew: CrewOwner::new(num_workers),
             cancellation: None,
             #[cfg(target_has_atomic = "64")]
             progress: None,
@@ -140,6 +147,7 @@ impl<W: Write> Lzma2WriterMt<W> {
             Ok(WorkUnit {
                 data,
                 options: single_chunk_options.clone(),
+                crew: self.crew.crew().clone(),
                 cancellation: self.cancellation.clone(),
                 #[cfg(target_has_atomic = "64")]
                 progress: self.progress.clone(),
@@ -289,6 +297,7 @@ fn encode_work_unit<W: Write>(
     let WorkUnit {
         data,
         options,
+        crew,
         cancellation,
         #[cfg(target_has_atomic = "64")]
         progress,
@@ -298,7 +307,7 @@ fn encode_work_unit<W: Write>(
     if !should_continue()? {
         return Ok(None);
     }
-    let mut writer = Lzma2Writer::new(inner, options);
+    let mut writer = Lzma2Writer::with_crew(inner, options, Some(crew));
     for chunk in data.chunks(64 * 1024) {
         if !should_continue()? {
             return Ok(None);
@@ -484,6 +493,7 @@ mod tests {
         WorkUnit {
             data,
             options,
+            crew: CrewOwner::new(1).crew().clone(),
             cancellation,
             #[cfg(target_has_atomic = "64")]
             progress: None,
